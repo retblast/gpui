@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
-    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles,
+    Pixels, Point, Radians, ScaledPixels, TimedTransformation, TransformationMatrix,
+    path::PathTiles,
 };
 use smallvec::SmallVec;
 use std::{
@@ -99,6 +100,9 @@ pub struct Scene {
     animations: Vec<SpriteAnimation>,
     /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
     sort_keys: Vec<(u64, u32)>,
+    paint_operations: Vec<ProjectiveOp>,
+    projective_depth: usize,
+    has_projective_layers: bool,
 }
 
 #[expect(missing_docs)]
@@ -119,6 +123,40 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.paint_operations.clear();
+        self.projective_depth = 0;
+        self.has_projective_layers = false;
+    }
+
+    pub(crate) fn push_projective_layer(&mut self, layer: ProjectiveLayer) {
+        self.projective_depth += 1;
+        self.has_projective_layers = true;
+        self.paint_operations
+            .push(ProjectiveOp::StartProjectiveLayer(layer));
+    }
+
+    pub(crate) fn pop_projective_layer(&mut self) {
+        self.projective_depth -= 1;
+        self.paint_operations
+            .push(ProjectiveOp::EndProjectiveLayer);
+    }
+
+    /// Record a projective group in an off-screen scene.
+    pub fn with_projective_layer<R>(
+        &mut self,
+        layer: ProjectiveLayer,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.push_projective_layer(layer);
+        let result = f(self);
+        self.pop_projective_layer();
+        result
+    }
+
+    /// Partition a frame into ordered passes for a projective compositor.
+    pub fn projective_passes(&self) -> Option<Vec<ProjectivePass>> {
+        self.has_projective_layers
+            .then(|| split_projective_passes(&mut self.paint_operations.iter()))
     }
 
     /// How long the window may wait between presents of this scene while only
@@ -162,6 +200,7 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self) {
+        self.paint_operations.push(ProjectiveOp::StartLayer);
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
             primitives: SmallVec::new(),
@@ -173,6 +212,7 @@ impl Scene {
     }
 
     pub fn pop_layer(&mut self) {
+        self.paint_operations.push(ProjectiveOp::EndLayer);
         self.layer_stack.pop();
         if self.layer_stack.is_empty() {
             let layer_primitives = std::mem::take(&mut self.layer_primitives);
@@ -256,6 +296,8 @@ impl Scene {
         }
 
         let kind = primitive.kind();
+        self.paint_operations
+            .push(ProjectiveOp::Primitive(primitive.as_ref().clone()));
         if let Primitive::NativeView(native_view) = primitive.as_ref()
             && !self
                 .native_view_paint_order
@@ -667,6 +709,116 @@ pub enum Primitive {
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
+}
+
+enum ProjectiveOp {
+    Primitive(Primitive),
+    StartLayer,
+    EndLayer,
+    StartProjectiveLayer(ProjectiveLayer),
+    EndProjectiveLayer,
+}
+
+/// A planar camera transform around the center of the group's face.
+#[derive(Clone, Copy, Debug)]
+pub struct ProjectiveTransform {
+    /// Distance from the camera to the plane before recession, in logical pixels.
+    pub perspective: Pixels,
+    /// How far the plane recedes away from the camera.
+    pub recession: Pixels,
+    /// Tilt around the horizontal axis.
+    pub rotate_x: Radians,
+    /// Tilt around the vertical axis.
+    pub rotate_y: Radians,
+}
+
+/// A rounded face that limits a composited projective layer to one region.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerMask {
+    /// Visible face of the layer, in device pixels.
+    pub bounds: Bounds<ScaledPixels>,
+    /// Corner radius of the face, in device pixels.
+    pub radius: ScaledPixels,
+}
+
+/// Paint metadata for the contents of a projective pass.
+#[derive(Clone, Copy, Debug)]
+pub struct ProjectiveLayer {
+    /// Region of the untransformed paint, including space for its shadow.
+    pub source: Bounds<ScaledPixels>,
+    /// Center of the visible face, which can differ from the source center.
+    pub origin: Point<ScaledPixels>,
+    /// Destination clip inherited from the group's parent.
+    pub clip: ContentMask<ScaledPixels>,
+    /// Camera transform for the entire group.
+    pub transform: ProjectiveTransform,
+    /// Ratio of device pixels to logical pixels.
+    pub scale_factor: f32,
+    /// Blur radius applied to the layer when it is composited, in device pixels.
+    pub blur: ScaledPixels,
+    /// Rounded mask applied to the composited layer.
+    pub mask: Option<LayerMask>,
+}
+
+/// One ordered operation for a renderer that can composite projective groups.
+pub enum ProjectivePass {
+    /// Usual GPUI batches, already sorted in paint order for this pass.
+    Draw(Box<Scene>),
+    /// Draw the inner passes into an isolated image, then project it.
+    Composite(ProjectiveLayer, Vec<ProjectivePass>),
+}
+
+fn split_projective_passes<'a>(
+    operations: &mut impl Iterator<Item = &'a ProjectiveOp>,
+) -> Vec<ProjectivePass> {
+    let mut passes = Vec::new();
+    let mut ordinary = Scene::default();
+    let mut layer_depth = 0usize;
+    let mut drew = false;
+    while let Some(operation) = operations.next() {
+        match operation {
+            ProjectiveOp::Primitive(primitive) => {
+                ordinary.insert_primitive(primitive.clone());
+                drew = true;
+            }
+            ProjectiveOp::StartLayer => {
+                layer_depth += 1;
+                ordinary.push_layer();
+            }
+            ProjectiveOp::EndLayer => {
+                layer_depth = layer_depth.saturating_sub(1);
+                ordinary.pop_layer();
+            }
+            ProjectiveOp::StartProjectiveLayer(layer) => {
+                if drew {
+                    for _ in 0..layer_depth {
+                        ordinary.pop_layer();
+                    }
+                    ordinary.finish();
+                    passes.push(ProjectivePass::Draw(Box::new(std::mem::take(
+                        &mut ordinary,
+                    ))));
+                    for _ in 0..layer_depth {
+                        ordinary.push_layer();
+                    }
+                    drew = false;
+                }
+                let children = split_projective_passes(operations);
+                if !children.is_empty() {
+                    passes.push(ProjectivePass::Composite(*layer, children));
+                }
+            }
+            ProjectiveOp::EndProjectiveLayer => break,
+        }
+    }
+    if drew {
+        for _ in 0..layer_depth {
+            ordinary.pop_layer();
+        }
+        ordinary.finish();
+        passes.push(ProjectivePass::Draw(Box::new(ordinary)));
+    }
+    passes
 }
 
 #[expect(missing_docs)]

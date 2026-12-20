@@ -5177,6 +5177,86 @@ impl Window {
     /// after the element's background so they layer on top of the fill.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
+    /// Record a paint-only perspective group. Layout, hitboxes and focus stay
+    /// in the original coordinates. Backends without a projective compositor
+    /// draw its original primitives in place.
+    ///
+    /// `source` includes the space needed by shadows. `origin` is the
+    /// center of the visible face inside that source.
+    pub fn paint_projective_layer<R>(
+        &mut self,
+        source: Bounds<Pixels>,
+        origin: Point<Pixels>,
+        transform: crate::ProjectiveTransform,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        if transform.recession == px(0.) && transform.rotate_x.0 == 0. && transform.rotate_y.0 == 0.
+        {
+            return f(self);
+        }
+        let scale_factor = self.scale_factor();
+        let source = self.cover_bounds(source);
+        let clip = self.snapped_content_mask();
+        self.rendered_frame
+            .scene
+            .push_projective_layer(crate::ProjectiveLayer {
+                source,
+                origin: origin.scale(scale_factor),
+                clip,
+                transform,
+                scale_factor,
+                blur: crate::ScaledPixels(0.),
+                mask: None,
+            });
+        let result = f(self);
+        self.rendered_frame.scene.pop_projective_layer();
+        result
+    }
+
+    /// Record a paint-only group that is composited with a blur and an
+    /// optional rounded mask. Layout, hitboxes and focus stay in the original
+    /// coordinates.
+    pub fn paint_blurred_projective_layer<R>(
+        &mut self,
+        source: Bounds<Pixels>,
+        origin: Point<Pixels>,
+        transform: crate::ProjectiveTransform,
+        blur: Pixels,
+        mask: Option<(Bounds<Pixels>, Pixels)>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        let scale_factor = self.scale_factor();
+        let source_bounds = source;
+        let source = self.cover_bounds(source);
+        let clip = self.snapped_content_mask();
+        self.rendered_frame
+            .scene
+            .push_projective_layer(crate::ProjectiveLayer {
+                source,
+                origin: origin.scale(scale_factor),
+                clip,
+                transform,
+                scale_factor,
+                blur: blur.scale(scale_factor),
+                mask: mask.map(|(bounds, radius)| crate::LayerMask {
+                    bounds: bounds.scale(scale_factor),
+                    radius: radius.scale(scale_factor),
+                }),
+            });
+        self.content_mask_stack.push(ContentMask {
+            bounds: source_bounds.inset(px(-1.)),
+        });
+        let result = f(self);
+        self.content_mask_stack.pop();
+        self.rendered_frame.scene.pop_projective_layer();
+        result
+    }
+
+    /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
+    /// z-index. Inset shadows are skipped; paint those with [`Self::paint_inset_shadows`]
+    /// after the element's background so they layer on top of the fill.
     pub fn paint_drop_shadows(
         &mut self,
         bounds: Bounds<Pixels>,

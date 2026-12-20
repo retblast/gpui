@@ -2,9 +2,11 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ProjectiveLayer,
+    ProjectivePass, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
+    quad_depth_scale,
 };
+use wgpu::util::DeviceExt as _;
 use gpui_util::collections::FxHashMap;
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
@@ -62,12 +64,72 @@ fn least_common_multiple(left: u64, right: u64) -> u64 {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GlobalParams {
     viewport_size: [f32; 2],
+    viewport_origin: [f32; 2],
     path_paint_base: u32,
     path_curve_base: u32,
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
     pad: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+#[derive(Clone, Copy)]
+struct TargetRegion {
+    origin: [f32; 2],
+    size: Size<DevicePixels>,
+}
+
+impl TargetRegion {
+    fn full(size: Size<DevicePixels>) -> Self {
+        Self {
+            origin: [0., 0.],
+            size,
+        }
+    }
+
+    fn cover(bounds: Bounds<ScaledPixels>) -> Self {
+        let left = bounds.left().0.floor();
+        let top = bounds.top().0.floor();
+        let right = bounds.right().0.ceil();
+        let bottom = bounds.bottom().0.ceil();
+        Self {
+            origin: [left, top],
+            size: Size {
+                width: DevicePixels((right - left).max(1.) as i32),
+                height: DevicePixels((bottom - top).max(1.) as i32),
+            },
+        }
+    }
+
+    fn dimensions(&self) -> [f32; 2] {
+        [self.size.width.0 as f32, self.size.height.0 as f32]
+    }
+}
+
+struct LayerTarget {
+    size: Size<DevicePixels>,
+    view: wgpu::TextureView,
+}
+
+// The WGSL `Projection` struct in projective.wgsl must match this layout.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Projection {
+    viewport: [f32; 2],
+    viewport_origin: [f32; 2],
+    origin: [f32; 2],
+    source: PodBounds,
+    angles: [f32; 2],
+    distance_and_depth: [f32; 2],
+    blur: f32,
+    mask_radius: f32,
+    mask_enabled: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+    mask_bounds: [f32; 4],
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -204,6 +266,8 @@ struct WgpuResources {
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
+    projective_pipeline: Option<wgpu::RenderPipeline>,
+    projective_targets: Vec<LayerTarget>,
 }
 
 struct CachedTextureBindGroup {
@@ -225,8 +289,6 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
-    /// Read by the headless renderer to create its render target.
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
 }
@@ -1339,6 +1401,8 @@ impl WgpuRendererCore {
                 globals_buffer,
                 globals_bind_group,
                 instance_data,
+                projective_pipeline: None,
+                projective_targets: Vec::new(),
             },
             atlas,
             gamma_offset,
@@ -1352,7 +1416,6 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
-            #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
             target_format,
             max_texture_size,
         }
@@ -1415,21 +1478,267 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&gamma_params),
         );
 
-        self.record_frame(scene, target_view, size, clear_color, queries)
-            .inspect_err(|_| {
-                // Queue writes are staged before encoding; flush them even if the frame fails.
-                self.resources.queue.submit(std::iter::empty());
+        let result = if let Some(passes) = scene.projective_passes() {
+            self.render_projective_passes(
+                &passes,
+                target_view,
+                TargetRegion::full(size),
+                clear_color,
+                0,
+                queries,
+            )
+        } else {
+            self.record_frame(
+                scene,
+                target_view,
+                TargetRegion::full(size),
+                wgpu::LoadOp::Clear(clear_color),
+                queries,
+            )
+        };
+        result.inspect_err(|_| {
+            // Queue writes are staged before encoding; flush them even if the frame fails.
+            self.resources.queue.submit(std::iter::empty());
+        })
+    }
+
+    fn render_projective_passes(
+        &mut self,
+        passes: &[ProjectivePass],
+        target: &wgpu::TextureView,
+        region: TargetRegion,
+        clear: wgpu::Color,
+        depth: usize,
+        mut queries: Option<&mut (dyn FrameQueries + 'static)>,
+    ) -> Result<()> {
+        let empty = Scene::default();
+        self.record_frame(&empty, target, region, wgpu::LoadOp::Clear(clear), None)?;
+        for paint in passes {
+            match paint {
+                ProjectivePass::Draw(scene) => {
+                    self.record_frame(
+                        scene,
+                        target,
+                        region,
+                        wgpu::LoadOp::Load,
+                        queries.as_deref_mut(),
+                    )?;
+                }
+                ProjectivePass::Composite(layer, children) => {
+                    if layer.source.is_empty() {
+                        continue;
+                    }
+                    let cropped = TargetRegion::cover(layer.source);
+                    let source = self.projective_target(cropped.size, depth)?;
+                    self.render_projective_passes(
+                        children,
+                        &source,
+                        cropped,
+                        wgpu::Color::TRANSPARENT,
+                        depth + 1,
+                        None,
+                    )?;
+                    self.composite_projective_layer(*layer, &source, cropped, target, region);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn projective_target(
+        &mut self,
+        size: Size<DevicePixels>,
+        depth: usize,
+    ) -> Result<wgpu::TextureView> {
+        anyhow::ensure!(
+            size.width.0 > 0
+                && size.height.0 > 0
+                && size.width.0 as u32 <= self.max_texture_size
+                && size.height.0 as u32 <= self.max_texture_size,
+            "invalid projective target size: {size:?}"
+        );
+        let targets = &mut self.resources.projective_targets;
+        if let Some(entry) = targets.get(depth).filter(|entry| entry.size == size) {
+            return Ok(entry.view.clone());
+        }
+        let texture = self
+            .resources
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("projective_layer"),
+                size: wgpu::Extent3d {
+                    width: size.width.0 as u32,
+                    height: size.height.0 as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let entry = LayerTarget {
+            size,
+            view: view.clone(),
+        };
+        if let Some(slot) = targets.get_mut(depth) {
+            *slot = entry;
+        } else {
+            targets.push(entry);
+        }
+        Ok(view)
+    }
+
+    fn composite_projective_layer(
+        &mut self,
+        layer: ProjectiveLayer,
+        source: &wgpu::TextureView,
+        source_region: TargetRegion,
+        target: &wgpu::TextureView,
+        target_region: TargetRegion,
+    ) {
+        let resources = &mut self.resources;
+        let device = &resources.device;
+        let pipeline = resources.projective_pipeline.get_or_insert_with(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("projective_composite"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("projective.wgsl").into()),
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("projective_composite"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vertex"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fragment"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.target_format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
             })
+        });
+        let viewport = target_region.dimensions();
+        let transform = layer.transform;
+        let (mask_enabled, mask_radius, mask_bounds) = match layer.mask {
+            Some(mask)
+                if mask.bounds.right() > mask.bounds.left()
+                    && mask.bounds.bottom() > mask.bounds.top() =>
+            {
+                let origin = source_region.origin;
+                (
+                    1u32,
+                    mask.radius.as_f32().max(0.),
+                    [
+                        mask.bounds.origin.x.0 - origin[0],
+                        mask.bounds.origin.y.0 - origin[1],
+                        mask.bounds.right().0 - origin[0],
+                        mask.bounds.bottom().0 - origin[1],
+                    ],
+                )
+            }
+            _ => (0u32, 0., [0., 0., 0., 0.]),
+        };
+        let geometry = Projection {
+            viewport,
+            viewport_origin: target_region.origin,
+            origin: [layer.origin.x.0, layer.origin.y.0],
+            source: PodBounds {
+                origin: source_region.origin,
+                size: source_region.dimensions(),
+            },
+            angles: [transform.rotate_x.0, transform.rotate_y.0],
+            distance_and_depth: [
+                (f32::from(transform.perspective) * layer.scale_factor).max(1.),
+                f32::from(transform.recession) * layer.scale_factor,
+            ],
+            blur: layer.blur.as_f32(),
+            mask_radius,
+            mask_enabled,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+            mask_bounds,
+        };
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("projection"),
+            contents: bytemuck::bytes_of(&geometry),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("projective_group"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
+                },
+            ],
+        });
+        let clip = layer.clip.bounds;
+        let [x, y] = target_region.origin;
+        let left = (clip.left().0 - x).floor().clamp(0., viewport[0]) as u32;
+        let right = (clip.right().0 - x).ceil().clamp(0., viewport[0]) as u32;
+        let top = (clip.top().0 - y).floor().clamp(0., viewport[1]) as u32;
+        let bottom = (clip.bottom().0 - y).ceil().clamp(0., viewport[1]) as u32;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        if right > left && bottom > top {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_scissor_rect(left, top, right - left, bottom - top);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        resources.queue.submit([encoder.finish()]);
     }
 
     fn record_frame(
         &mut self,
         scene: &Scene,
         frame_view: &wgpu::TextureView,
-        size: Size<DevicePixels>,
-        clear_color: wgpu::Color,
+        region: TargetRegion,
+        load_op: wgpu::LoadOp<wgpu::Color>,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
+        let size = region.size;
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &mut instance_offset)
@@ -1447,13 +1756,16 @@ impl WgpuRendererCore {
             })?;
         let depth_scale = quad_depth_scale(scene.quads.len());
         let globals = GlobalParams {
-            viewport_size: [size.width.0 as f32, size.height.0 as f32],
+            viewport_size: region.dimensions(),
+            viewport_origin: region.origin,
             path_paint_base: instance_bindings.path_tiles.paint_base,
             path_curve_base: instance_bindings.path_tiles.curve_base,
             depth_scale,
             quad_count: scene.quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
             pad: 0,
+            pad1: 0,
+            pad2: 0,
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,
@@ -1489,7 +1801,7 @@ impl WgpuRendererCore {
                     view: frame_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
+                        load: load_op,
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,

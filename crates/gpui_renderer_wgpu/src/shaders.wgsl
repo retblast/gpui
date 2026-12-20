@@ -79,12 +79,15 @@ fn apply_contrast_and_gamma_correction3(sample: vec3<f32>, color: vec3<f32>, enh
 
 struct GlobalParams {
     viewport_size: vec2<f32>,
+    viewport_origin: vec2<f32>,
     path_paint_base: u32,
     path_curve_base: u32,
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
     pad: u32,
+    pad1: u32,
+    pad2: u32,
 }
 
 struct GammaParams {
@@ -184,7 +187,7 @@ struct TransformationMatrix {
 }
 
 fn to_device_position_impl(position: vec2<f32>) -> vec4<f32> {
-    let device_position = position / globals.viewport_size * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    let device_position = (position - globals.viewport_origin) / globals.viewport_size * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
     return vec4<f32>(device_position, 0.0, 1.0);
 }
 
