@@ -1438,11 +1438,9 @@ fn apply_force_width_to_ascii_layout(layout: &mut LineLayout, force_width: Pixel
     let mut last_base_actual_x = px(0.);
 
     for run in layout.runs.iter_mut() {
-        let len = run.glyphs.len();
-        for i in 0..len {
-            let index = run.glyphs.indices()[i];
-            let position = &mut run.glyphs.positions_mut()[i];
-            let shaped_x = position.x;
+        for glyph in run.glyphs.glyphs.iter_mut() {
+            let shaped_x = glyph.position.x;
+            let index = glyph.index;
 
             if cluster_index != Some(index) {
                 if cluster_index.is_some() {
@@ -1452,13 +1450,13 @@ fn apply_force_width_to_ascii_layout(layout: &mut LineLayout, force_width: Pixel
 
                 let forced_x = cell * force_width;
                 if (shaped_x - forced_x).abs() > px(1.) {
-                    position.x = forced_x;
+                    glyph.position.x = forced_x;
                 }
                 last_base_shaped_x = shaped_x;
-                last_base_actual_x = position.x;
+                last_base_actual_x = glyph.position.x;
                 cluster_index = Some(index);
             } else {
-                position.x = last_base_actual_x + (shaped_x - last_base_shaped_x);
+                glyph.position.x = last_base_actual_x + (shaped_x - last_base_shaped_x);
             }
         }
     }
