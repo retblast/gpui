@@ -150,6 +150,7 @@ struct Background {
     // 1u is LinearGradient
     // 2u is PatternSlash
     // 3u is Checkerboard
+    // 4u is RadialLight
     tag: u32,
     // 0u is sRGB color
     // 1u is Oklab color
@@ -448,6 +449,18 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
     }
 
     switch (prepared.tag) {
+        case 4u: {
+            // Match the twelve nested ellipses from the CPU light painter.
+            // See Background::radial_light for the two axis parameters.
+            let x = background.colors[0];
+            let y = background.colors[1];
+            let uv = (position - bounds.origin) / bounds.size;
+            let radii = max(vec2<f32>(x.percentage, y.percentage), vec2<f32>(0.00001));
+            let distance = length((uv - vec2<f32>(x.color.h, y.color.h)) / radii);
+            let band = max(1.0, ceil(distance * 12.0)) / 12.0;
+            let strength = saturate(1.0 - band * 0.94);
+            color.a *= strength * strength;
+        }
         case 1u: {
             // -90 degrees to match the CSS gradient angle.
             let radians = (background.gradient_angle_or_pattern_height % 360.0 - 90.0)

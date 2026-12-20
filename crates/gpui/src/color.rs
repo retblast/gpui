@@ -750,6 +750,7 @@ pub(crate) enum BackgroundTag {
     LinearGradient = 1,
     PatternSlash = 2,
     Checkerboard = 3,
+    RadialLight = 4,
 }
 
 /// A color space for color interpolation.
@@ -792,6 +793,7 @@ pub struct Background {
 impl std::fmt::Debug for Background {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self.tag {
+            BackgroundTag::RadialLight => write!(f, "RadialLight({:?})", self.solid),
             BackgroundTag::Solid => write!(f, "Solid({:?})", self.solid),
             BackgroundTag::LinearGradient => write!(
                 f,
@@ -944,6 +946,27 @@ impl LinearColorStop {
 }
 
 impl Background {
+    /// An elliptical light with its center and radii relative to the quad.
+    /// The WGPU renderer clips the light to the quad's rounded corners.
+    pub fn radial_light(color: impl Into<Hsla>, center: [f32; 2], radii: [f32; 2]) -> Self {
+        // Preserve the GPU buffer layout. This tag uses each stop for one
+        // axis, with center in h and radius in percentage. Opacity only
+        // changes alpha, leaving both coordinates intact.
+        let axis = |i: usize| LinearColorStop {
+            color: Hsla {
+                h: center[i],
+                ..Hsla::default()
+            },
+            percentage: radii[i],
+        };
+        Self {
+            tag: BackgroundTag::RadialLight,
+            solid: color.into(),
+            colors: [axis(0), axis(1)],
+            ..Self::default()
+        }
+    }
+
     /// Returns the solid color if this is a solid background, None otherwise.
     pub fn as_solid(&self) -> Option<Hsla> {
         if self.tag == BackgroundTag::Solid {
@@ -978,7 +1001,7 @@ impl Background {
             BackgroundTag::Solid => self.solid.is_transparent(),
             BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()),
             BackgroundTag::PatternSlash => self.solid.is_transparent(),
-            BackgroundTag::Checkerboard => self.solid.is_transparent(),
+            BackgroundTag::Checkerboard | BackgroundTag::RadialLight => self.solid.is_transparent(),
         }
     }
 }
