@@ -1314,6 +1314,7 @@ pub struct Window {
     focus_lost_path: SmallVec<[FocusId; 8]>,
     default_prevented: bool,
     mouse_position: Point<Pixels>,
+    mouse_left_window: bool,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -2493,6 +2494,7 @@ impl Window {
             focus_lost_path: SmallVec::new(),
             default_prevented: true,
             mouse_position,
+            mouse_left_window: false,
             mouse_hit_test: HitTest::default(),
             modifiers,
             capslock,
@@ -4041,7 +4043,11 @@ impl Window {
             .records
             .reconcile_native_view_hitboxes(&kept)
         {
-            self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+            self.mouse_hit_test = if self.mouse_left_window {
+            HitTest::default()
+        } else {
+            self.rendered_frame.hit_test(self.mouse_position)
+        };
         }
 
         self.invalidator.set_phase(DrawPhase::Focus);
@@ -4281,7 +4287,11 @@ impl Window {
         self.prepaint_deferred_draws(overlay_deferred_start, cx);
 
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = if self.mouse_left_window {
+            HitTest::default()
+        } else {
+            self.rendered_frame.hit_test(self.mouse_position)
+        };
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -6647,6 +6657,23 @@ impl Window {
             | PlatformInput::ModifiersChanged(_) => false,
         };
 
+        // Keep the last position for event handlers, but do not hit-test it
+        // after the pointer leaves. This also handles file drops translated
+        // into mouse events above.
+        match &event {
+            PlatformInput::MouseExited(_) => self.mouse_left_window = true,
+            PlatformInput::MouseMove(_)
+            | PlatformInput::MouseDown(_)
+            | PlatformInput::MouseUp(_)
+            | PlatformInput::Scroll(_)
+            | PlatformInput::Pinch(_)
+            | PlatformInput::Touch(_)
+            | PlatformInput::LongPress(_)
+            | PlatformInput::TouchDrag(_)
+            | PlatformInput::BackGesture(_) => self.mouse_left_window = false,
+            _ => {}
+        }
+
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
@@ -6845,7 +6872,12 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        // Exit listeners still need the hitbox the pointer just left.
+        self.mouse_hit_test = if self.mouse_left_window && !event.is::<crate::MouseExitEvent>() {
+            HitTest::default()
+        } else {
+            self.rendered_frame.hit_test(self.mouse_position())
+        };
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -8273,7 +8305,11 @@ impl Window {
         self.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
         self.prepaint_deferred_draws(0, cx);
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = if self.mouse_left_window {
+            HitTest::default()
+        } else {
+            self.rendered_frame.hit_test(self.mouse_position)
+        };
 
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
