@@ -1345,7 +1345,7 @@ impl LineLayoutCache {
                 .layout_line(&text, font_size, runs);
 
             if let Some(force_width) = force_width {
-                apply_force_width_to_layout(&mut layout, force_width);
+                apply_force_width_to_layout(&mut layout, force_width, text.as_str());
             }
 
             let key = Arc::new(CacheKey {
@@ -1393,7 +1393,17 @@ impl LineLayoutCache {
 // loop must not advance the cell counter for these zero-advance glyphs,
 // otherwise they get displaced into the next cell. We detect them by checking
 // whether shaped x has advanced by at least half a cell beyond the last base.
-fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
+// ASCII text uses the cluster offsets instead. A cell grid gives one cell to
+// every ASCII character, and a ligature merges characters into one glyph. The
+// shaper reports the byte offset of the cluster as the glyph index, so the
+// distance between the starts of two clusters is the number of characters of
+// the first cluster.
+fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels, text: &str) {
+    if text.is_ascii() {
+        apply_force_width_to_ascii_layout(layout, force_width);
+        return;
+    }
+
     let mut glyph_pos: usize = 0;
     // NEG_INFINITY ensures the first glyph is always classified as a base.
     let mut last_base_shaped_x = px(f32::NEG_INFINITY);
@@ -1411,6 +1421,42 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
                 last_base_shaped_x = shaped_x;
                 last_base_actual_x = position.x;
                 glyph_pos += 1;
+            } else {
+                position.x = last_base_actual_x + (shaped_x - last_base_shaped_x);
+            }
+        }
+    }
+}
+
+// Places the glyphs of ASCII text on a fixed cell grid while keeping the cell
+// span of ligature clusters intact.
+fn apply_force_width_to_ascii_layout(layout: &mut LineLayout, force_width: Pixels) {
+    let mut cell: usize = 0;
+    let mut cluster_start: usize = 0;
+    let mut cluster_index: Option<usize> = None;
+    let mut last_base_shaped_x = px(f32::NEG_INFINITY);
+    let mut last_base_actual_x = px(0.);
+
+    for run in layout.runs.iter_mut() {
+        let len = run.glyphs.len();
+        for i in 0..len {
+            let index = run.glyphs.indices()[i];
+            let position = &mut run.glyphs.positions_mut()[i];
+            let shaped_x = position.x;
+
+            if cluster_index != Some(index) {
+                if cluster_index.is_some() {
+                    cell += index.saturating_sub(cluster_start).max(1);
+                }
+                cluster_start = index;
+
+                let forced_x = cell * force_width;
+                if (shaped_x - forced_x).abs() > px(1.) {
+                    position.x = forced_x;
+                }
+                last_base_shaped_x = shaped_x;
+                last_base_actual_x = position.x;
+                cluster_index = Some(index);
             } else {
                 position.x = last_base_actual_x + (shaped_x - last_base_shaped_x);
             }
@@ -2370,10 +2416,22 @@ mod tests {
         let cell_width = px(8.);
         let mut layout = make_layout(vec![glyph_at(0., 0), glyph_at(8., 1), glyph_at(16., 2)]);
 
-        apply_force_width_to_layout(&mut layout, cell_width);
+        apply_force_width_to_layout(&mut layout, cell_width, "abc");
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0., 8., 16.]);
+    }
+
+    #[test]
+    fn test_force_width_ascii_ligature_preserves_cell_span() {
+        let cell_width = px(8.);
+        // "->a": the ligature covers byte offsets 0..2, so 'a' starts at cell 2.
+        let mut layout = make_layout(vec![glyph_at(0., 0), glyph_at(8., 2)]);
+
+        apply_force_width_to_layout(&mut layout, cell_width, "->a");
+
+        let positions = glyph_x_positions(&layout);
+        assert_eq!(positions, vec![0., 16.]);
     }
 
     #[test]
@@ -2385,7 +2443,7 @@ mod tests {
             glyph_at(0., 3), // ี (combining mark, same x)
         ]);
 
-        apply_force_width_to_layout(&mut layout, cell_width);
+        apply_force_width_to_layout(&mut layout, cell_width, "กี");
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0., 0.]);
@@ -2396,7 +2454,7 @@ mod tests {
         let cell_width = px(8.);
         let mut layout = make_layout(vec![glyph_at(0., 0), glyph_at(0., 3), glyph_at(8., 6)]);
 
-        apply_force_width_to_layout(&mut layout, cell_width);
+        apply_force_width_to_layout(&mut layout, cell_width, "กีก");
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0., 0., 8.]);
@@ -2413,7 +2471,7 @@ mod tests {
             glyph_at(8., 9), // next base
         ]);
 
-        apply_force_width_to_layout(&mut layout, cell_width);
+        apply_force_width_to_layout(&mut layout, cell_width, "ก้่ก");
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0., 0., 0., 8.]);
@@ -2429,7 +2487,7 @@ mod tests {
             glyph_at(19.8, 2), // >1px off from 16.0, corrected
         ]);
 
-        apply_force_width_to_layout(&mut layout, cell_width);
+        apply_force_width_to_layout(&mut layout, cell_width, "abc");
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0.5, 8., 16.]);
@@ -2442,7 +2500,7 @@ mod tests {
         // The combining mark must align to the base's actual position, not the grid slot.
         let mut layout = make_layout(vec![glyph_at(0.5, 0), glyph_at(0.5, 3)]);
 
-        apply_force_width_to_layout(&mut layout, cell_width);
+        apply_force_width_to_layout(&mut layout, cell_width, "กี");
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0.5, 0.5]);
