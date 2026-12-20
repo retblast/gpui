@@ -426,6 +426,11 @@ fn prepare_background(background: Background) -> PreparedBackground {
             result.color0 = linear_srgb_to_oklab(srgba_to_linear(result.color0));
             result.color1 = linear_srgb_to_oklab(srgba_to_linear(result.color1));
         }
+    } else if (background.tag == 4u) {
+        result.color0 = hsla_to_rgba(background.solid);
+        // Pack the radial light center into unused color1.xy so fs_quad
+        // restores it without adding another inter-stage varying.
+        result.color1 = vec4<f32>(background.colors[0].color.h, background.colors[1].color.h, 0.0, 0.0);
     } else {
         result.color0 = hsla_to_rgba(background.solid);
     }
@@ -635,6 +640,10 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     quad.background.gradient_angle_or_pattern_height = input.background_params.x;
     quad.background.colors[0].percentage = input.background_params.y;
     quad.background.colors[1].percentage = input.background_params.z;
+    if (quad.background.tag == 4u) {
+        quad.background.colors[0].color.h = input.background_color1.x;
+        quad.background.colors[1].color.h = input.background_color1.y;
+    }
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_tag);
     let background = background_color(prepared, quad.background, quad.bounds, input.position.xy);
