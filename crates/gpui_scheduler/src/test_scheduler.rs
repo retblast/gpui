@@ -699,19 +699,29 @@ impl Scheduler for TestScheduler {
     fn schedule_blocking(&self, runnable: Runnable<RunnableMeta>) {
         #[cfg(not(target_family = "wasm"))]
         if self.state.lock().blocking.enabled {
+            struct Completion {
+                state: Arc<Mutex<SchedulerState>>,
+                thread: thread::Thread,
+            }
+            impl Drop for Completion {
+                fn drop(&mut self) {
+                    let mut state = self.state.lock();
+                    state.blocking.workers.remove(&thread::current().id());
+                    state.blocking.pending -= 1;
+                    state.blocking.completed_since_poll = true;
+                    state.unparked = true;
+                    drop(state);
+                    self.thread.unpark();
+                }
+            }
             self.state.lock().blocking.pending += 1;
-            let thread = self.thread.clone();
-            let completion = mem::DropGuard::new(self.state.clone(), move |state| {
-                let mut state = state.lock();
-                state.blocking.workers.remove(&thread::current().id());
-                state.blocking.pending -= 1;
-                state.blocking.completed_since_poll = true;
-                state.unparked = true;
-                drop(state);
-                thread.unpark();
-            });
+            let completion = Completion {
+                state: self.state.clone(),
+                thread: self.thread.clone(),
+            };
             blocking::unblock(move || {
                 completion
+                    .state
                     .lock()
                     .blocking
                     .workers
