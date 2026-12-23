@@ -85,53 +85,76 @@ Wire semantics required from the server:
 - The v2 single-rectangle request keeps working. The GPUI client falls back to
   `set_material` with the largest region when the server binds below version 3.
 
-## rcomp server changes
+## rcomp server implementation
 
-The current `rcomp` `meniscus_material_manager_v1` v2 has these gaps:
+The v3 server extension and subsurface composition are implemented in rcomp
+commits `0a1186f` and subsequent fixes. The server:
 
-1. `Hint` stores one `Material { tag, rect, optics }`. It cannot carry a list,
-   per-region radius or per-region tag.
-2. `scanout/kawase.rs` computes `radius = 12.0 * scale` per rectangle instead
-   of reading a client radius.
-3. `material::region` returns one rectangle plus an optional mask. Multiple
-   regions need one pass list, while sharing one Kawase scratch pyramid per
-   output.
-4. `material::region` gates on `SurfaceTag::effective(preferences)`, which
-   honors reduced transparency and power saver but not `high_contrast`.
-   High contrast should also skip blur/refraction and use the static rim path.
-5. Subsurface composition must be verified. The overlay layer is a
-   `wl_subsurface` child of the window's base surface. The compositor must
-   draw base content before the overlay, and the blur source for overlay
-   regions must include the base surface below it, not only the output behind
-   the window.
+- keeps `Hint { material, regions }` double-buffered through `Cacheable`, with
+  `set_material`, `clear_regions` and `add_region` semantics matching the XML,
+  a 64-region cap, per-region clipping and radius clamping;
+- shares one Kawase scratch and one command encoder per output for all regions,
+  with per-region radius, bevel optics and scissor bounds;
+- gives nested regions the same raw blur source with stronger bevel optics,
+  without a second blur, tint or saturation pass;
+- gates blur and optics on reduced transparency, high contrast and power saver;
+- composites `wl_subsurface` overlays above base content, includes the base
+  surface in overlay blur sources, respects synchronized commits, and routes
+  pointer input by subsurface input regions while keyboard focus stays on the
+  root surface;
+- publishes `cursor_light` in compositor-global logical coordinates to the
+  focused client.
 
-Suggested server-side shape:
+The Meniscus adapter is implemented in meniscus commit `8d34ca9`:
+`ui/src/theme/compositor.rs` maps ordered `SurfaceRegion` lists to
+`CompositorRegion`, applies preference fallback including high contrast, and
+provides overlay-layer and cursor-light helpers. Meniscus crates pin GPUI
+commit `dc69d453`.
 
-- Replace `Hint(Option<Material>)` with `Hint { material: Option<Material>,
-  regions: Vec<Region> }` and a `Region { tag, rect: [f32; 4], radius: f32 }`.
-  Keep `Cacheable` copying pending state on commit. Implement
-  `clear_regions`/`add_region` against the pending list; keep `set_material`
-  clearing the list and `add_region` clearing the legacy material.
-- In `material::region`, return `Vec<MaterialRegion>` clipped per entry using
-  the existing surface/output clipping, with the radius clamped after
-  clipping. Cap the list at 64.
-- In `scanout/kawase.rs`, build one blur scratch for the union of all region
-  bounds and padding. Record/scissor each region against the same blurred
-  source. Put the region's radius into the shader uniform instead of the
-  hardcoded `12 * scale`.
-- Apply optics once per region over the raw source. For nested regions (a
-  small pebble inside a toolbar region), do not blur already-blurred chrome
-  and do not add a second tint or saturation pass. Give the inner region
-  stronger bevel refraction/fringe/rim over the same blurred source.
-- Keep all per-region passes under one command encoder submit and one damage
-  footprint.
-- Gate blur and optics on reduced transparency, power saver and high contrast.
-  When disabled, skip the blur pyramid and optic displacement; applications
-  draw their static tint and rim.
-- Publish `cursor_light` to the focused client as today. GPUI exposes the raw
-  compositor logical coordinates. A Meniscus adapter that needs window-local
-  coordinates must either map them on the client or use a future surface-local
-  cursor-light variant.
+## Demo
+
+`crates/gpui/examples/compositor_regions.rs` draws:
+
+- a patterned base layer with grid lines, coloured cards and text,
+- a transparent overlay with glass chrome, three nested pebble buttons, a
+  draggable transparent refraction lens and four toggle buttons,
+- toggles for reduced transparency, high contrast, power saver and the
+  overlay split,
+- the latest `cursor_light` position.
+
+Run it under rcomp:
+
+```sh
+cargo run -p gpui --example compositor_regions
+```
+
+Expected checks:
+
+- On an rcomp server with the v3 extension: blur and bevel optics appear only
+  inside tagged regions, including the nested buttons over the toolbar. The
+  lens shows the base content refracted behind it and stays aligned while
+  dragged or resized at integer and fractional scale.
+- Outside regions the base grid and cards stay sharp.
+- Toggling reduced transparency, high contrast or power saver removes blur and
+  optics while keeping static tint/rim and layout.
+- Toggling the overlay off draws the same UI on the base surface through the
+  legacy path.
+- With the material manager global absent, everything still renders and the
+  calls no-op.
+- On a v2-only server, the largest region uses the old single-rect path.
+
+## Remaining work
+
+- If an application needs both base-layer and overlay-layer region hints at
+  once, add an explicit layer parameter to the public setter. The current API
+  follows the active effect layer.
+- Cursor light is in compositor logical coordinates; mapping to window-local
+  coordinates needs either client-side window placement knowledge or a server
+  extension.
+- rcomp PLAN tracks remaining hardware GPU timing, backdrop-region reuse and
+  physical display acceptance gaps.
+- Meniscus's full Nix build waits for the GPUI commit `dc69d453` to be pushed
+  to `retblast/gpui`.
 
 ## Demo
 
