@@ -479,6 +479,48 @@ impl WgpuRenderer {
         )
     }
 
+    /// Creates an additional renderer for another surface that shares this
+    /// renderer's GPU context and sprite atlas.
+    ///
+    /// This is used for companion surfaces such as a compositor overlay layer
+    /// in the same window. The new surface must be compatible with the current
+    /// device and format.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn new_shared_surface<W>(
+        &self,
+        window: &W,
+        config: WgpuSurfaceConfig,
+    ) -> anyhow::Result<Self>
+    where
+        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
+        let gpu_context = self
+            .context
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("cannot create a companion surface: no GPU context"))?;
+        let window_handle = window
+            .window_handle()
+            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
+        let (surface, context) = {
+            let context_ref = gpu_context.borrow();
+            let context = context_ref
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("GPU context is unavailable"))?;
+            let surface = create_surface(&context.instance, window_handle.as_raw())?;
+            context.check_compatible_with_surface(&surface)?;
+            (surface, context.clone())
+        };
+        Self::new_internal(
+            Some(gpu_context),
+            &context,
+            surface,
+            config,
+            false,
+            self.compositor_gpu,
+            Rc::clone(&self.atlas),
+        )
+    }
+
     #[cfg(target_family = "wasm")]
     pub fn new_from_canvas(
         context: &WgpuContext,

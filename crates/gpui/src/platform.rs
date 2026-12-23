@@ -1417,6 +1417,34 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn is_hovered(&self) -> bool;
     fn background_appearance(&self) -> WindowBackgroundAppearance;
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
+
+    /// Replaces the compositor region hints attached to one layer of this
+    /// window. The regions are surface-local logical pixels; the platform
+    /// clips and clamps them before forwarding them to the compositor.
+    /// Passing an empty slice clears the hints. Platforms without a supporting
+    /// compositor protocol ignore the request.
+    fn set_compositor_regions(
+        &self,
+        _layer: crate::CompositorLayer,
+        _regions: &[crate::CompositorRegion],
+    ) {
+    }
+
+    /// Replaces the window's compositor layer split configuration. Platforms
+    /// without overlay support ignore the request.
+    fn set_compositor_layer_split(&self, _split: crate::CompositorLayerSplit) {}
+
+    /// Returns the compositor-owned cursor light position in compositor
+    /// logical coordinates, when the platform supplies one.
+    fn cursor_light_position(&self) -> Option<Point<Pixels>> {
+        None
+    }
+
+    /// Registers the callback invoked when the compositor cursor light moves
+    /// or is cleared. The callback runs on the main thread outside of any
+    /// window update.
+    fn on_cursor_light_change(&self, _callback: Box<dyn FnMut(Option<Point<Pixels>>)>) {}
+
     fn get_title(&self) -> String {
         String::new()
     }
@@ -1453,6 +1481,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
 
     fn draw(&self, scene: &Scene) -> DrawOutcome;
+
+    /// Draws the window's base scene and, when present, its overlay scene.
+    /// Backends without layer-split support ignore the overlay and draw the
+    /// base scene through [`Self::draw`].
+    fn draw_compositor_layers(&self, base: &Scene, _overlay: Option<&Scene>) -> DrawOutcome {
+        self.draw(base)
+    }
+
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;

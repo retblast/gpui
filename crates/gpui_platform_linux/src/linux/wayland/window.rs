@@ -15,7 +15,7 @@ use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
 use wayland_client::{
     Proxy,
-    protocol::{wl_callback, wl_output, wl_seat, wl_surface},
+    protocol::{wl_callback, wl_output, wl_seat, wl_subsurface, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
@@ -36,16 +36,25 @@ use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Capslock, CompositorLayer, CompositorLayerSplit, CompositorRegion,
+    Corners, Decorations, DevicePixels, ExternalDragPayload, FrameRequestSource, GpuSpecs,
+    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    ResizeEdge, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControls, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
+    normalize_compositor_regions,
     popup::PopupOptions,
     px, size,
 };
+
+fn raw_window_for(surface: &wl_surface::WlSurface) -> Option<RawWindow> {
+    let display = surface.backend().upgrade()?.display_ptr().cast::<c_void>();
+    Some(RawWindow {
+        window: surface.id().as_ptr().cast::<c_void>(),
+        display,
+    })
+}
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
 #[derive(Default)]
@@ -62,6 +71,7 @@ pub(crate) struct Callbacks {
     close: Option<Box<dyn FnOnce()>>,
     appearance_changed: Option<Box<dyn FnMut()>>,
     button_layout_changed: Option<Box<dyn FnMut()>>,
+    cursor_light_change: Option<Box<dyn FnMut(Option<Point<Pixels>>)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -101,6 +111,13 @@ struct InProgressConfigure {
     tiling: Tiling,
 }
 
+struct WaylandOverlay {
+    surface: wl_surface::WlSurface,
+    subsurface: wl_subsurface::WlSubsurface,
+    viewport: Option<wp_viewport::WpViewport>,
+    renderer: WgpuRenderer,
+}
+
 pub(super) struct WaylandWindowState {
     surface_state: WaylandSurfaceState,
     parent: Option<WaylandWindowStatePtr>,
@@ -108,6 +125,12 @@ pub(super) struct WaylandWindowState {
     /// block, popups don't). Children are closed before this window closes.
     children: FxHashMap<ObjectId, bool>,
     pub(super) surface: wl_surface::WlSurface,
+    overlay: Option<WaylandOverlay>,
+    compositor_layer_split: CompositorLayerSplit,
+    compositor_regions: Vec<CompositorRegion>,
+    compositor_region_layer: CompositorLayer,
+    cursor_light: Option<Point<Pixels>>,
+    buffer_scale: i32,
     title: String,
     app_id: Option<String>,
     appearance: WindowAppearance,
@@ -667,6 +690,12 @@ impl WaylandWindowState {
             parent,
             children: FxHashMap::default(),
             surface,
+            overlay: None,
+            compositor_layer_split: CompositorLayerSplit::default(),
+            compositor_regions: Vec::new(),
+            compositor_region_layer: CompositorLayer::Base,
+            cursor_light: None,
+            buffer_scale: 1,
             title: title.to_string(),
             app_id: options.app_id,
             kde_blur: None,
@@ -709,6 +738,157 @@ impl WaylandWindowState {
             || self.background_appearance != WindowBackgroundAppearance::Opaque
     }
 
+    fn set_buffer_scale(&mut self, factor: i32) {
+        self.buffer_scale = factor;
+        self.surface.set_buffer_scale(factor);
+        if let Some(overlay) = &self.overlay {
+            overlay.surface.set_buffer_scale(factor);
+        }
+    }
+
+    fn enable_overlay(&mut self) {
+        if self.overlay.is_some() {
+            self.apply_overlay_input_region();
+            return;
+        }
+        let Some(subcompositor) = self.globals.subcompositor.clone() else {
+            log::debug!("compositor does not provide wl_subcompositor; layer split disabled");
+            return;
+        };
+        let Some(base_renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        let surface = self.globals.compositor.create_surface(&self.globals.qh, ());
+        let Some(raw_window) = raw_window_for(&surface) else {
+            surface.destroy();
+            return;
+        };
+        let device_bounds = self.bounds.to_device_pixels(self.scale);
+        let config = WgpuSurfaceConfig {
+            size: device_bounds.size,
+            transparent: true,
+            preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
+        };
+        let renderer = match base_renderer.new_shared_surface(&raw_window, config) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                log::warn!("failed to create compositor overlay renderer: {error:#}");
+                surface.destroy();
+                return;
+            }
+        };
+        let subsurface =
+            subcompositor.get_subsurface(&surface, &self.surface, &self.globals.qh, ());
+        subsurface.set_position(0, 0);
+        surface.set_buffer_scale(self.buffer_scale);
+        let viewport = self
+            .globals
+            .viewporter
+            .as_ref()
+            .map(|viewporter| viewporter.get_viewport(&surface, &self.globals.qh, ()));
+        if let Some(viewport) = &viewport {
+            viewport.set_destination(
+                f32::from(self.bounds.size.width).max(1.0) as i32,
+                f32::from(self.bounds.size.height).max(1.0) as i32,
+            );
+        }
+        self.overlay = Some(WaylandOverlay {
+            surface,
+            subsurface,
+            viewport,
+            renderer,
+        });
+        self.apply_overlay_input_region();
+    }
+
+    fn disable_overlay(&mut self) {
+        let Some(mut overlay) = self.overlay.take() else {
+            return;
+        };
+        overlay.renderer.destroy();
+        overlay.subsurface.destroy();
+        if let Some(viewport) = overlay.viewport.take() {
+            viewport.destroy();
+        }
+        overlay.surface.destroy();
+    }
+
+    fn apply_overlay_input_region(&self) {
+        let Some(overlay) = &self.overlay else {
+            return;
+        };
+        if self.compositor_layer_split.overlay_interactive {
+            overlay.surface.set_input_region(None);
+        } else {
+            let region = self.globals.compositor.create_region(&self.globals.qh, ());
+            overlay.surface.set_input_region(Some(&region));
+            region.destroy();
+        }
+    }
+
+    fn resize_overlay(&mut self) {
+        let Some(overlay) = &mut self.overlay else {
+            return;
+        };
+        let device_bounds = self.bounds.to_device_pixels(self.scale);
+        overlay.renderer.update_drawable_size(device_bounds.size);
+        if let Some(viewport) = &overlay.viewport {
+            viewport.set_destination(
+                f32::from(self.bounds.size.width).max(1.0) as i32,
+                f32::from(self.bounds.size.height).max(1.0) as i32,
+            );
+        }
+    }
+
+    fn sync_compositor_regions(&mut self) {
+        let target = match self.compositor_region_layer {
+            CompositorLayer::Base => self.surface.clone(),
+            CompositorLayer::Overlay => {
+                let Some(overlay) = &self.overlay else {
+                    return;
+                };
+                overlay.surface.clone()
+            }
+        };
+        let Some(manager) = self.globals.material_manager.clone() else {
+            return;
+        };
+        let regions = normalize_compositor_regions(&self.compositor_regions, self.bounds.size);
+        if manager.version() >= 3 {
+            manager.clear_regions(&target);
+            for region in &regions {
+                manager.add_region(
+                    &target,
+                    region.tag.as_str().to_owned(),
+                    f64::from(region.x),
+                    f64::from(region.y),
+                    f64::from(region.width),
+                    f64::from(region.height),
+                    f64::from(region.radius),
+                );
+            }
+        } else {
+            // Older servers support one rectangle per surface. Forward the
+            // largest region through the legacy request as a best-effort
+            // fallback.
+            let legacy = regions
+                .iter()
+                .max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)));
+            if let Some(region) = legacy {
+                manager.set_material(
+                    &target,
+                    region.tag.as_str().to_owned(),
+                    region.x.round() as i32,
+                    region.y.round() as i32,
+                    region.width.round() as i32,
+                    region.height.round() as i32,
+                );
+            } else {
+                manager.set_material(&target, String::new(), 0, 0, 0, 0);
+            }
+        }
+    }
+
     fn update_subpixel_layout(&mut self) {
         use wayland_client::protocol::wl_output::Subpixel;
         let is_bgr = self
@@ -718,6 +898,9 @@ impl WaylandWindowState {
             .is_some_and(|s| s == Subpixel::HorizontalBgr);
         if let Some(renderer) = &mut self.renderer {
             renderer.set_subpixel_layout(is_bgr);
+        }
+        if let Some(overlay) = &mut self.overlay {
+            overlay.renderer.set_subpixel_layout(is_bgr);
         }
     }
 
@@ -802,6 +985,7 @@ impl Drop for WaylandWindow {
 
         let client = state.client.clone();
 
+        state.disable_overlay();
         state.renderer.take();
 
         // Destroy blur first, this has no dependencies.
@@ -853,6 +1037,75 @@ impl WaylandWindow {
 
     fn borrow_mut(&self) -> RefMut<'_, WaylandWindowState> {
         self.0.state.borrow_mut()
+    }
+
+    fn draw_with_overlay(&self, base: &Scene, overlay: Option<&Scene>) -> gpui::DrawOutcome {
+        let mut state = self.borrow_mut();
+        let state = &mut *state;
+        if state.renderer.is_none() {
+            return gpui::DrawOutcome::Presented;
+        }
+
+        let base_lost = state
+            .renderer
+            .as_ref()
+            .is_some_and(WgpuRenderer::device_lost);
+        let overlay_lost = state
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.renderer.device_lost());
+        if base_lost || overlay_lost {
+            let base_raw = raw_window_for(&state.surface);
+            let overlay_raw = state
+                .overlay
+                .as_ref()
+                .and_then(|overlay| raw_window_for(&overlay.surface));
+            if base_lost {
+                if let (Some(renderer), Some(raw_window)) = (state.renderer.as_mut(), base_raw)
+                    && let Err(err) = renderer.recover(&raw_window)
+                {
+                    log::warn!("GPU recovery failed, will retry on next frame: {err}");
+                }
+            }
+            if overlay_lost {
+                if let (Some(overlay), Some(raw_window)) = (state.overlay.as_mut(), overlay_raw)
+                    && let Err(err) = overlay.renderer.recover(&raw_window)
+                {
+                    log::warn!("overlay GPU recovery failed, will retry on next frame: {err}");
+                }
+            }
+            state.redraw_requested = true;
+            return gpui::DrawOutcome::Presented;
+        }
+
+        // Surface state changed during this GPUI tick is included in this presentation.
+        state.redraw_requested = false;
+        if state.pending_frame_callback.is_none() {
+            let callback = state.surface.frame(&state.globals.qh, state.surface.id());
+            state.pending_frame_callback = Some(callback);
+        }
+
+        let mut overlay_needs_redraw = false;
+        if let (Some(scene), Some(overlay)) = (overlay, state.overlay.as_mut()) {
+            let presented = overlay.renderer.draw(scene);
+            overlay_needs_redraw = !presented || overlay.renderer.needs_redraw();
+        }
+
+        let Some(renderer) = state.renderer.as_mut() else {
+            return gpui::DrawOutcome::Presented;
+        };
+        let presented = renderer.draw(base);
+        if presented {
+            state.presentation = PresentationState::Presented;
+            self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+        } else {
+            state.presentation = state.presentation.failed();
+            self.0.frame_loop.set(FrameLoop::PresentationFailed);
+        }
+        if renderer.needs_redraw() || overlay_needs_redraw {
+            state.redraw_requested = true;
+        }
+        gpui::DrawOutcome::Presented
     }
 
     pub(super) fn new(
@@ -920,6 +1173,15 @@ impl WaylandWindowStatePtr {
 
     pub(crate) fn surface(&self) -> wl_surface::WlSurface {
         self.state.borrow().surface.clone()
+    }
+
+    pub(crate) fn has_surface(&self, surface_id: &ObjectId) -> bool {
+        let state = self.state.borrow();
+        state.surface.id() == *surface_id
+            || state
+                .overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.surface.id() == *surface_id)
     }
 
     pub(crate) fn toplevel(&self) -> Option<xdg_toplevel::XdgToplevel> {
@@ -1085,6 +1347,53 @@ impl WaylandWindowStatePtr {
     pub(super) fn request_redraw(&self) {
         self.state.borrow_mut().redraw_requested = true;
         self.schedule_frame();
+    }
+
+    pub(crate) fn set_compositor_regions(
+        &self,
+        layer: CompositorLayer,
+        regions: &[CompositorRegion],
+    ) {
+        let mut state = self.state.borrow_mut();
+        let regions = normalize_compositor_regions(regions, state.bounds.size);
+        if state.compositor_regions == regions && state.compositor_region_layer == layer {
+            return;
+        }
+        state.compositor_regions = regions;
+        state.compositor_region_layer = layer;
+        state.sync_compositor_regions();
+        drop(state);
+        self.request_redraw();
+    }
+
+    pub(crate) fn set_compositor_layer_split(&self, split: CompositorLayerSplit) {
+        let mut state = self.state.borrow_mut();
+        if state.compositor_layer_split == split {
+            return;
+        }
+        state.compositor_layer_split = split;
+        if split.enabled {
+            state.enable_overlay();
+            state.resize_overlay();
+            state.apply_overlay_input_region();
+        } else {
+            state.disable_overlay();
+        }
+        state.sync_compositor_regions();
+        drop(state);
+        self.request_redraw();
+    }
+
+    pub(crate) fn set_cursor_light(&self, light: Option<Point<Pixels>>) {
+        if self.state.borrow().cursor_light == light {
+            return;
+        }
+        self.state.borrow_mut().cursor_light = light;
+        let callback = self.callbacks.borrow_mut().cursor_light_change.take();
+        if let Some(mut fun) = callback {
+            fun(light);
+            self.callbacks.borrow_mut().cursor_light_change = Some(fun);
+        }
     }
 
     fn update_ime_enabled(&self) {
@@ -1389,10 +1698,18 @@ impl WaylandWindowStatePtr {
     #[allow(clippy::mutable_key_type)]
     pub(crate) fn handle_surface_event(
         &self,
+        surface_id: &ObjectId,
         event: wl_surface::Event,
         outputs: FxHashMap<ObjectId, Output>,
     ) {
         let mut state = self.state.borrow_mut();
+        let is_overlay = state
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.surface.id() == *surface_id);
+        if is_overlay {
+            return;
+        }
 
         match event {
             wl_surface::Event::Enter { output } => {
@@ -1412,7 +1729,7 @@ impl WaylandWindowStatePtr {
 
                 // We use `PreferredBufferScale` instead to set the scale if it's available
                 if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
+                    state.set_buffer_scale(scale);
                     drop(state);
                     self.rescale(scale as f32);
                 } else {
@@ -1434,7 +1751,7 @@ impl WaylandWindowStatePtr {
 
                 // We use `PreferredBufferScale` instead to set the scale if it's available
                 if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
+                    state.set_buffer_scale(scale);
                     drop(state);
                     self.rescale(scale as f32);
                 } else {
@@ -1448,7 +1765,7 @@ impl WaylandWindowStatePtr {
             wl_surface::Event::PreferredBufferScale { factor } => {
                 // We use `WpFractionalScale` instead to set the scale if it's available
                 if state.globals.fractional_scale_manager.is_none() {
-                    state.surface.set_buffer_scale(factor);
+                    state.set_buffer_scale(factor);
                     drop(state);
                     self.rescale(factor as f32);
                     self.request_redraw();
@@ -1499,6 +1816,8 @@ impl WaylandWindowStatePtr {
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(device_bounds.size);
             }
+            state.resize_overlay();
+            state.sync_compositor_regions();
             (state.bounds.size, state.scale)
         };
 
@@ -1590,6 +1909,9 @@ impl WaylandWindowStatePtr {
             return;
         }
         self.state.borrow_mut().active = focus;
+        if !focus {
+            self.set_cursor_light(None);
+        }
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
@@ -1949,6 +2271,22 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().background_appearance
     }
 
+    fn set_compositor_regions(&self, layer: CompositorLayer, regions: &[CompositorRegion]) {
+        self.0.set_compositor_regions(layer, regions);
+    }
+
+    fn set_compositor_layer_split(&self, split: CompositorLayerSplit) {
+        self.0.set_compositor_layer_split(split);
+    }
+
+    fn cursor_light_position(&self) -> Option<Point<Pixels>> {
+        self.borrow().cursor_light
+    }
+
+    fn on_cursor_light_change(&self, callback: Box<dyn FnMut(Option<Point<Pixels>>)>) {
+        self.0.callbacks.borrow_mut().cursor_light_change = Some(callback);
+    }
+
     fn is_subpixel_rendering_supported(&self) -> bool {
         let client = self.borrow().client.get_client();
         let state = client.borrow();
@@ -2040,52 +2378,11 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
-        let mut state = self.borrow_mut();
-        let state = &mut *state;
-        let Some(renderer) = &mut state.renderer else {
-            return gpui::DrawOutcome::Presented;
-        };
+        self.draw_with_overlay(scene, None)
+    }
 
-        if renderer.device_lost() {
-            let raw_window = RawWindow {
-                window: state.surface.id().as_ptr().cast::<std::ffi::c_void>(),
-                display: state
-                    .surface
-                    .backend()
-                    .upgrade()
-                    .unwrap()
-                    .display_ptr()
-                    .cast::<std::ffi::c_void>(),
-            };
-            match renderer.recover(&raw_window) {
-                Ok(()) => {}
-                Err(err) => {
-                    log::warn!("GPU recovery failed, will retry on next frame: {err}");
-                }
-            }
-
-            state.redraw_requested = true;
-            return gpui::DrawOutcome::Presented;
-        }
-
-        // Surface state changed during this GPUI tick is included in this presentation.
-        state.redraw_requested = false;
-        if state.pending_frame_callback.is_none() {
-            let callback = state.surface.frame(&state.globals.qh, state.surface.id());
-            state.pending_frame_callback = Some(callback);
-        }
-        if renderer.draw(scene) {
-            state.presentation = PresentationState::Presented;
-            self.0.frame_loop.set(FrameLoop::AwaitingCallback);
-        } else {
-            state.presentation = state.presentation.failed();
-            self.0.frame_loop.set(FrameLoop::PresentationFailed);
-        }
-
-        if renderer.needs_redraw() {
-            state.redraw_requested = true;
-        }
-        gpui::DrawOutcome::Presented
+    fn draw_compositor_layers(&self, base: &Scene, overlay: Option<&Scene>) -> gpui::DrawOutcome {
+        self.draw_with_overlay(base, overlay)
     }
 
     fn schedule_frame(&self) {

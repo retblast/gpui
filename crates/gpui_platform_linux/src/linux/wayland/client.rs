@@ -39,7 +39,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -85,6 +85,7 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
     display::{WaylandDisplay, refresh_interval_from_millihertz},
+    meniscus::{Event as MaterialEvent, MeniscusMaterialManagerV1},
     window::WaylandWindowStatePtr,
 };
 
@@ -258,6 +259,8 @@ pub(crate) struct Globals {
         Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     pub(super) decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     pub(super) layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
+    pub(super) subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+    pub(super) material_manager: Option<MeniscusMaterialManagerV1>,
     pub(super) kde_blur_manager: Option<org_kde_kwin_blur_manager::OrgKdeKwinBlurManager>,
     pub(super) background_effects_manager:
         Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
@@ -310,6 +313,8 @@ impl Globals {
             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
+            subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
+            material_manager: globals.bind(&qh, 1..=3, ()).ok(),
             kde_blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
@@ -1707,6 +1712,8 @@ delegate_noop!(WaylandClientStatePtr: ignore wl_region::WlRegion);
 delegate_noop!(WaylandClientStatePtr: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(WaylandClientStatePtr: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(WaylandClientStatePtr: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(WaylandClientStatePtr: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(WaylandClientStatePtr: ignore org_kde_kwin_blur_manager::OrgKdeKwinBlurManager);
 delegate_noop!(WaylandClientStatePtr: ignore ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1);
@@ -1744,7 +1751,13 @@ pub(crate) fn get_window(
     state: &mut RefMut<WaylandClientState>,
     surface_id: &ObjectId,
 ) -> Option<WaylandWindowStatePtr> {
-    state.windows.get(surface_id).cloned()
+    state.windows.get(surface_id).cloned().or_else(|| {
+        state
+            .windows
+            .values()
+            .find(|window| window.has_surface(surface_id))
+            .cloned()
+    })
 }
 
 impl Dispatch<wl_surface::WlSurface, ()> for WaylandClientStatePtr {
@@ -1766,7 +1779,7 @@ impl Dispatch<wl_surface::WlSurface, ()> for WaylandClientStatePtr {
         let outputs = state.outputs.clone();
         drop(state);
 
-        window.handle_surface_event(event, outputs);
+        window.handle_surface_event(&surface.id(), event, outputs);
     }
 }
 
@@ -1922,6 +1935,30 @@ impl Dispatch<xdg_popup::XdgPopup, ObjectId> for WaylandClientStatePtr {
         if should_close {
             // The close logic will be handled in drop_window()
             window.close();
+        }
+    }
+}
+
+impl Dispatch<MeniscusMaterialManagerV1, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _manager: &MeniscusMaterialManagerV1,
+        event: MaterialEvent,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let MaterialEvent::CursorLight { x, y } = event;
+        let client = this.get_client();
+        let window = {
+            let state = client.borrow();
+            state
+                .keyboard_focused_window
+                .clone()
+                .or_else(|| state.mouse_focused_window.clone())
+        };
+        if let Some(window) = window {
+            window.set_cursor_light(Some(point(px(x as f32), px(y as f32))));
         }
     }
 }

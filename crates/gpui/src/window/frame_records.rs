@@ -129,6 +129,8 @@ pub(crate) struct FrameRecord {
     pub(crate) paint_children: Vec<Child>,
     last_used_frame: u64,
     painted: bool,
+    /// True if paint inserted primitives into the window overlay scene.
+    painted_overlay: bool,
     /// True if this record or a descendant holds an [`OuterGroupBinding`].
     has_outer_groups: bool,
 }
@@ -252,7 +254,15 @@ impl FrameRecords {
     }
 
     pub(crate) fn is_reusable(&self, id: FrameRecordId) -> bool {
-        self.records.get(id).is_some_and(|record| record.painted)
+        self.records
+            .get(id)
+            .is_some_and(|record| record.painted && !record.painted_overlay)
+    }
+
+    /// Marks the current record as painting into the overlay scene, so it
+    /// cannot be reused without running its paint callback again.
+    pub(crate) fn mark_current_overlay(&mut self) {
+        self.records[self.current].painted_overlay = true;
     }
 
     pub(crate) fn bind_outer_group(
@@ -509,6 +519,7 @@ impl FrameRecords {
             return;
         };
         record.painted = false;
+        record.painted_overlay = false;
         record.has_outer_groups = false;
         record.mouse_listeners.clear();
         record.paint_operations.clear();
@@ -537,6 +548,7 @@ impl FrameRecords {
         record.prepaint_children.clear();
         record.paint_children.clear();
         record.painted = false;
+        record.painted_overlay = false;
         record.has_outer_groups = false;
         if is_root {
             self.root_pool = Some(record);
@@ -588,6 +600,7 @@ impl FrameRecords {
         let mut record = self.record_pool.pop().unwrap_or_default();
         record.last_used_frame = self.frame_generation;
         record.painted = false;
+        record.painted_overlay = false;
         record.has_outer_groups = false;
         let id = self.records.insert(record);
         if self.tx_depth > 0 {

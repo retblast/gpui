@@ -71,6 +71,11 @@ pub(crate) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    compositor_regions_base: Vec<crate::CompositorRegion>,
+    compositor_regions_overlay: Vec<crate::CompositorRegion>,
+    compositor_layer_split: crate::CompositorLayerSplit,
+    cursor_light: Option<Point<Pixels>>,
+    cursor_light_callback: Option<Box<dyn FnMut(Option<Point<Pixels>>)>>,
 }
 
 #[derive(Clone)]
@@ -180,6 +185,11 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            compositor_regions_base: Vec::new(),
+            compositor_regions_overlay: Vec::new(),
+            compositor_layer_split: crate::CompositorLayerSplit::default(),
+            cursor_light: None,
+            cursor_light_callback: None,
         })))
     }
     pub fn simulate_close(&self) {
@@ -445,6 +455,36 @@ impl TestWindow {
     pub fn set_start_external_drag_result(&self, result: bool) {
         self.0.lock().start_external_drag_result = result;
     }
+
+    /// Returns the region hints received for one compositor layer.
+    pub fn compositor_regions(
+        &self,
+        layer: crate::CompositorLayer,
+    ) -> Vec<crate::CompositorRegion> {
+        let state = self.0.lock();
+        match layer {
+            crate::CompositorLayer::Base => state.compositor_regions_base.clone(),
+            crate::CompositorLayer::Overlay => state.compositor_regions_overlay.clone(),
+        }
+    }
+
+    /// Returns the layer split configuration received by the platform window.
+    pub fn compositor_layer_split(&self) -> crate::CompositorLayerSplit {
+        self.0.lock().compositor_layer_split
+    }
+
+    /// Updates the compositor cursor light and notifies the registered callback.
+    pub fn simulate_cursor_light(&self, position: Option<Point<Pixels>>) {
+        let callback = {
+            let mut state = self.0.lock();
+            state.cursor_light = position;
+            state.cursor_light_callback.take()
+        };
+        if let Some(mut callback) = callback {
+            callback(position);
+            self.0.lock().cursor_light_callback = Some(callback);
+        }
+    }
 }
 
 impl PlatformWindow for TestWindow {
@@ -672,6 +712,30 @@ impl PlatformWindow for TestWindow {
     fn set_app_id(&mut self, _app_id: &str) {}
 
     fn set_background_appearance(&self, _background: WindowBackgroundAppearance) {}
+
+    fn set_compositor_regions(
+        &self,
+        layer: crate::CompositorLayer,
+        regions: &[crate::CompositorRegion],
+    ) {
+        let mut state = self.0.lock();
+        match layer {
+            crate::CompositorLayer::Base => state.compositor_regions_base = regions.to_vec(),
+            crate::CompositorLayer::Overlay => state.compositor_regions_overlay = regions.to_vec(),
+        }
+    }
+
+    fn set_compositor_layer_split(&self, split: crate::CompositorLayerSplit) {
+        self.0.lock().compositor_layer_split = split;
+    }
+
+    fn cursor_light_position(&self) -> Option<Point<Pixels>> {
+        self.0.lock().cursor_light
+    }
+
+    fn on_cursor_light_change(&self, callback: Box<dyn FnMut(Option<Point<Pixels>>)>) {
+        self.0.lock().cursor_light_callback = Some(callback);
+    }
 
     #[cfg(target_os = "macos")]
     fn set_edited(&mut self, edited: bool) {

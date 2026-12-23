@@ -871,6 +871,8 @@ pub(crate) struct Frame {
     pub(crate) records: FrameRecords,
     dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
+    pub(crate) overlay_scene: Scene,
+    compositor_layer: crate::CompositorLayer,
     window_control_hitboxes: Vec<(WindowControlArea, HitboxId)>,
     pub(crate) deferred_draws: SlotMap<DeferredDrawId, DeferredDraw>,
     active_deferred_draws: Vec<DeferredDrawId>,
@@ -979,7 +981,9 @@ impl PrepaintCheckpoint {
 impl Frame {
     #[inline]
     pub(crate) fn push_layer(&mut self) {
-        if self.records.is_at_root() {
+        if self.compositor_layer == crate::CompositorLayer::Overlay {
+            self.overlay_scene.push_layer();
+        } else if self.records.is_at_root() {
             self.scene.push_layer();
         } else {
             self.records.push_layer();
@@ -988,7 +992,9 @@ impl Frame {
 
     #[inline]
     pub(crate) fn pop_layer(&mut self) {
-        if self.records.is_at_root() {
+        if self.compositor_layer == crate::CompositorLayer::Overlay {
+            self.overlay_scene.pop_layer();
+        } else if self.records.is_at_root() {
             self.scene.pop_layer();
         } else {
             self.records.pop_layer();
@@ -997,7 +1003,12 @@ impl Frame {
 
     #[inline]
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<crate::scene::Primitive>) {
-        if self.records.is_at_root() {
+        if self.compositor_layer == crate::CompositorLayer::Overlay {
+            if !self.records.is_at_root() {
+                self.records.mark_current_overlay();
+            }
+            self.overlay_scene.insert_primitive(primitive);
+        } else if self.records.is_at_root() {
             self.scene.insert_primitive(primitive);
         } else {
             self.records.insert_primitive(primitive);
@@ -1010,11 +1021,35 @@ impl Frame {
         sprite: MonochromeSprite,
         animation: SpriteAnimation,
     ) {
-        if self.records.is_at_root() {
+        if self.compositor_layer == crate::CompositorLayer::Overlay {
+            if !self.records.is_at_root() {
+                self.records.mark_current_overlay();
+            }
+            self.overlay_scene.insert_animated_sprite(sprite, animation);
+        } else if self.records.is_at_root() {
             self.scene.insert_animated_sprite(sprite, animation);
         } else {
             self.records.insert_animated_sprite(sprite, animation);
         }
+    }
+
+    #[inline]
+    pub(crate) fn active_scene_mut(&mut self) -> &mut Scene {
+        if self.compositor_layer == crate::CompositorLayer::Overlay {
+            &mut self.overlay_scene
+        } else {
+            &mut self.scene
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_compositor_layer(&mut self, layer: crate::CompositorLayer) {
+        self.compositor_layer = layer;
+    }
+
+    #[inline]
+    pub(crate) fn compositor_layer(&self) -> crate::CompositorLayer {
+        self.compositor_layer
     }
 
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
@@ -1031,6 +1066,8 @@ impl Frame {
             records: FrameRecords::default(),
             dispatch_tree,
             scene: Scene::default(),
+            overlay_scene: Scene::default(),
+            compositor_layer: crate::CompositorLayer::Base,
             window_control_hitboxes: Vec::new(),
             deferred_draws: SlotMap::with_key(),
             active_deferred_draws: Vec::new(),
@@ -1323,6 +1360,10 @@ pub struct Window {
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) button_layout_observers: SingleSubscriberSet<AnyObserver>,
+    compositor_regions: Vec<crate::CompositorRegion>,
+    compositor_layer_split: crate::CompositorLayerSplit,
+    cursor_light: Option<Point<Pixels>>,
+    pub(crate) cursor_light_observers: SingleSubscriberSet<AnyObserver>,
     active: Rc<Cell<bool>>,
     visibility: WindowVisibility,
     pub(crate) visibility_observers:
@@ -1787,6 +1828,7 @@ impl Window {
         let content_size = platform_window.content_size();
         let scale_factor = platform_window.scale_factor();
         let appearance = platform_window.appearance();
+        let cursor_light = platform_window.cursor_light_position();
         let text_system = Rc::new(WindowTextSystem::new(cx.text_system().clone()));
         #[cfg(feature = "profiler")]
         let clock = cx.background_executor().clock();
@@ -2295,6 +2337,22 @@ impl Window {
                     .log_err();
             }
         }));
+        platform_window.on_cursor_light_change(Box::new({
+            let mut cx = cx.to_async();
+            move |light| {
+                handle
+                    .update(&mut cx, |_, window, cx| {
+                        window.cursor_light_changed(light, cx)
+                    })
+                    .with_context(|| {
+                        format!(
+                            "handling cursor light change for window {:?}",
+                            handle.window_id()
+                        )
+                    })
+                    .log_err();
+            }
+        }));
         platform_window.on_active_status_change(Box::new({
             let mut cx = cx.to_async();
             move |active| {
@@ -2503,6 +2561,10 @@ impl Window {
             appearance,
             appearance_observers: SingleSubscriberSet::new(),
             button_layout_observers: SingleSubscriberSet::new(),
+            compositor_regions: Vec::new(),
+            compositor_layer_split: crate::CompositorLayerSplit::default(),
+            cursor_light,
+            cursor_light_observers: SingleSubscriberSet::new(),
             active,
             visibility,
             visibility_observers: SingleSubscriberSet::new(),
@@ -3023,6 +3085,9 @@ impl Window {
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
         let elapsed = cx.background_executor().now() - cx.synced_animation_epoch;
         self.rendered_frame.scene.advance_animations(elapsed);
+        self.rendered_frame
+            .overlay_scene
+            .advance_animations(elapsed);
     }
 
     /// Runs all callbacks scheduled via [`Self::on_next_frame`], returning how many ran.
@@ -3224,6 +3289,12 @@ impl Window {
         self.rendered_frame.scene.underlines.clone()
     }
 
+    /// Returns the quads painted into the compositor overlay scene.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_overlay_quads(&self) -> Vec<Quad> {
+        self.rendered_frame.overlay_scene.quads.clone()
+    }
+
     /// Requests a new size for the window's content area without requesting a
     /// move.
     ///
@@ -3283,6 +3354,17 @@ impl Window {
         self.button_layout_observers
             .clone()
             .retain(|callback| callback(self, cx));
+    }
+
+    fn cursor_light_changed(&mut self, light: Option<Point<Pixels>>, cx: &mut App) {
+        if self.cursor_light == light {
+            return;
+        }
+        self.cursor_light = light;
+        self.cursor_light_observers
+            .clone()
+            .retain(|callback| callback(self, cx));
+        self.refresh();
     }
 
     /// Returns the appearance of the current window.
@@ -3441,6 +3523,111 @@ impl Window {
     pub fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.platform_window
             .set_background_appearance(background_appearance);
+    }
+
+    /// Replaces the ordered compositor region hints for this window.
+    ///
+    /// Regions use surface-local logical pixels. They are clipped to the
+    /// current viewport, their radii are clamped to half the shorter side, and
+    /// at most [`crate::MAX_COMPOSITOR_REGIONS`] entries are kept. An empty
+    /// slice clears the hints. Hints are forwarded to the platform's active
+    /// effect surface: the overlay surface while a layer split is enabled,
+    /// otherwise the base surface. Repeated identical lists are ignored.
+    pub fn set_compositor_regions(&mut self, regions: &[crate::CompositorRegion]) {
+        let normalized = crate::normalize_compositor_regions(regions, self.viewport_size);
+        if normalized == self.compositor_regions {
+            return;
+        }
+        self.compositor_regions = normalized;
+        self.platform_window
+            .set_compositor_regions(self.compositor_effect_layer(), &self.compositor_regions);
+    }
+
+    /// Returns the current compositor region hints.
+    pub fn compositor_regions(&self) -> &[crate::CompositorRegion] {
+        &self.compositor_regions
+    }
+
+    /// Replaces the compositor layer split configuration.
+    ///
+    /// Enabling the split requests a transparent overlay surface above the
+    /// base surface. The overlay has an empty input region by default, so
+    /// pointer input stays on the base surface. Region hints follow the new
+    /// effect layer.
+    pub fn set_compositor_layer_split(&mut self, split: crate::CompositorLayerSplit) {
+        if split == self.compositor_layer_split {
+            return;
+        }
+        let previous = self.compositor_layer_split;
+        self.compositor_layer_split = split;
+        self.platform_window.set_compositor_layer_split(split);
+        let previous_layer = if previous.enabled {
+            crate::CompositorLayer::Overlay
+        } else {
+            crate::CompositorLayer::Base
+        };
+        let current_layer = self.compositor_effect_layer();
+        if previous_layer != current_layer {
+            self.platform_window
+                .set_compositor_regions(previous_layer, &[]);
+            self.platform_window
+                .set_compositor_regions(current_layer, &self.compositor_regions);
+        }
+    }
+
+    /// Returns the compositor layer split configuration.
+    pub fn compositor_layer_split(&self) -> crate::CompositorLayerSplit {
+        self.compositor_layer_split
+    }
+
+    fn compositor_effect_layer(&self) -> crate::CompositorLayer {
+        if self.compositor_layer_split.enabled {
+            crate::CompositorLayer::Overlay
+        } else {
+            crate::CompositorLayer::Base
+        }
+    }
+
+    /// Records subsequent paint calls into a compositor layer.
+    ///
+    /// This must be called during the paint phase, for example from an
+    /// [`Element::paint`] implementation. Layout and hit testing stay in the
+    /// window's normal element tree. Use [`crate::compositor_layer`] to wrap
+    /// an element tree for the overlay layer.
+    pub fn paint_compositor_layer<R>(
+        &mut self,
+        layer: crate::CompositorLayer,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        let previous = self.rendered_frame.compositor_layer();
+        self.rendered_frame.set_compositor_layer(layer);
+        let result = f(self);
+        self.rendered_frame.set_compositor_layer(previous);
+        result
+    }
+
+    /// Records subsequent paint calls into the overlay compositor layer.
+    pub fn paint_compositor_overlay<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.paint_compositor_layer(crate::CompositorLayer::Overlay, f)
+    }
+
+    /// Returns the compositor-owned cursor light position in compositor
+    /// logical coordinates, when the platform supplies one.
+    pub fn cursor_light_position(&self) -> Option<Point<Pixels>> {
+        self.cursor_light
+    }
+
+    /// Registers a callback invoked when the compositor cursor light changes.
+    pub fn observe_cursor_light(
+        &self,
+        mut callback: impl FnMut(&mut Window, &mut App) + 'static,
+    ) -> Subscription {
+        self.cursor_light_observers
+            .insert(Box::new(move |window, cx| {
+                callback(window, cx);
+                true
+            }))
     }
 
     /// Mark the window as dirty at the platform level.
@@ -4014,8 +4201,10 @@ impl Window {
                 );
             }
             self.rendered_frame.scene.finish();
+            self.rendered_frame.overlay_scene.finish();
         } else {
             self.rendered_frame.scene.clear();
+            self.rendered_frame.overlay_scene.clear();
             self.rendered_frame.tab_stops.clear();
         }
         self.rendered_frame
@@ -4044,15 +4233,28 @@ impl Window {
             .reconcile_native_view_hitboxes(&kept)
         {
             self.mouse_hit_test = if self.mouse_left_window {
-            HitTest::default()
-        } else {
-            self.rendered_frame.hit_test(self.mouse_position)
-        };
+                HitTest::default()
+            } else {
+                self.rendered_frame.hit_test(self.mouse_position)
+            };
         }
 
         self.invalidator.set_phase(DrawPhase::Focus);
-        self.scene_animation_interval
-            .set(self.rendered_frame.scene.animation_frame_interval());
+        let overlay_animation_interval = self
+            .compositor_layer_split
+            .enabled
+            .then(|| self.rendered_frame.overlay_scene.animation_frame_interval())
+            .flatten();
+        let animation_interval = match (
+            self.rendered_frame.scene.animation_frame_interval(),
+            overlay_animation_interval,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        self.scene_animation_interval.set(animation_interval);
         self.image_atlas_cache.finish_frame(
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
@@ -4136,7 +4338,13 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
-        let outcome = self.platform_window.draw(&self.rendered_frame.scene);
+        let overlay = self
+            .compositor_layer_split
+            .enabled
+            .then_some(&self.rendered_frame.overlay_scene);
+        let outcome = self
+            .platform_window
+            .draw_compositor_layers(&self.rendered_frame.scene, overlay);
         match outcome {
             crate::DrawOutcome::Presented => {
                 #[cfg(feature = "profiler")]
@@ -4298,6 +4506,9 @@ impl Window {
         let paint_start = self.window_profiler.now();
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
+        self.rendered_frame.overlay_scene.clear();
+        self.rendered_frame
+            .set_compositor_layer(crate::CompositorLayer::Base);
         root_element.paint(self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -5199,7 +5410,7 @@ impl Window {
         let source = self.cover_bounds(source);
         let clip = self.snapped_content_mask();
         self.rendered_frame
-            .scene
+            .active_scene_mut()
             .push_projective_layer(crate::ProjectiveLayer {
                 source,
                 origin: origin.scale(scale_factor),
@@ -5210,7 +5421,9 @@ impl Window {
                 mask: None,
             });
         let result = f(self);
-        self.rendered_frame.scene.pop_projective_layer();
+        self.rendered_frame
+            .active_scene_mut()
+            .pop_projective_layer();
         result
     }
 
@@ -5232,7 +5445,7 @@ impl Window {
         let source = self.cover_bounds(source);
         let clip = self.snapped_content_mask();
         self.rendered_frame
-            .scene
+            .active_scene_mut()
             .push_projective_layer(crate::ProjectiveLayer {
                 source,
                 origin: origin.scale(scale_factor),
@@ -5250,7 +5463,9 @@ impl Window {
         });
         let result = f(self);
         self.content_mask_stack.pop();
-        self.rendered_frame.scene.pop_projective_layer();
+        self.rendered_frame
+            .active_scene_mut()
+            .pop_projective_layer();
         result
     }
 
@@ -8393,6 +8608,9 @@ impl Window {
 
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
+        self.rendered_frame.overlay_scene.clear();
+        self.rendered_frame
+            .set_compositor_layer(crate::CompositorLayer::Base);
         let (request_layout_state, prepaint_state) = element.paint(self, cx);
         self.paint_deferred_draws(0..self.rendered_frame.active_deferred_draws.len(), cx);
         self.rendered_frame
@@ -8416,6 +8634,7 @@ impl Window {
 
         self.rendered_frame.window_active = self.active.get();
         self.invalidator.set_phase(DrawPhase::Focus);
+        self.rendered_frame.overlay_scene.finish();
         self.dispatch_focus_events(previous_focus_path, previous_window_active, cx);
         self.invalidator.set_phase(DrawPhase::None);
 

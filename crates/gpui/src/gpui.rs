@@ -39,6 +39,7 @@ mod asset_cache;
 mod assets;
 mod atlas;
 mod color;
+mod compositor;
 mod easing;
 mod element;
 mod elements;
@@ -155,6 +156,10 @@ pub use color::{
     Background, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard, green, hsla,
     linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,
     solid_background, swap_rgba_pa_to_bgra, transparent_black, transparent_white, white, yellow,
+};
+pub use compositor::{
+    CompositorLayer, CompositorLayerElement, CompositorLayerSplit, CompositorRegion, CompositorTag,
+    MAX_COMPOSITOR_REGIONS, compositor_layer, normalize_compositor_regions,
 };
 pub use easing::{
     bounce, ease_in_out, ease_out_quint, heartbeat, linear, pulsating_between, quadratic,
