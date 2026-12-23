@@ -3,6 +3,13 @@
 These are traps that past changes fell into. For how GPUI works, read the code
 and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Fork branches
+
+This fork keeps `main` as a mirror of `zed-industries/gpui`. Meniscus and
+R-suite changes live on the `meniscus` branch, which the weekly sync workflow
+rebases onto upstream `main`. Commit fork-specific work to `meniscus` or open
+pull requests against `meniscus`; do not put it on `main`.
+
 ## Public API and dependencies
 
 - When a bug lives in a dependency (wgpu, Swash, cosmic-text, ...), fix or
