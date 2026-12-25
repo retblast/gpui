@@ -868,7 +868,9 @@ struct Shadow {
     Bounds shape_bounds;
     Corners shape_corner_radii;
     uint inset;
-    uint pad; // align to 8 bytes
+    uint cutout;
+    Bounds cutout_bounds;
+    Corners cutout_corner_radii;
 };
 
 struct PreparedBlurredRoundedRect {
@@ -981,6 +983,11 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
         alpha = 1.0 - alpha;
         float element_distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
         alpha *= saturate(0.5 - element_distance);
+    }
+
+    if (shadow.cutout != 0u) {
+        float cutout_distance = quad_sdf(input.position.xy, shadow.cutout_bounds, shadow.cutout_corner_radii);
+        alpha *= saturate(cutout_distance + 0.5);
     }
 
     return input.color * float4(1., 1., 1., alpha);
