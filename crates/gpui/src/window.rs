@@ -5504,7 +5504,54 @@ impl Window {
                 shape_bounds,
                 shape_corner_radii: corner_radii.scale(scale_factor),
                 inset: false.into(),
-                pad: 0,
+                cutout: false.into(),
+                cutout_bounds: Bounds::default(),
+                cutout_corner_radii: Corners::default(),
+            });
+        }
+    }
+
+    /// Paint outer-only drop shadows from `shadows` into the scene at the current z-index.
+    /// Pixels inside the element's rounded rect (`bounds`, `corner_radii`) are discarded with
+    /// 1px antialiasing so translucent elements do not show their own shadow through them.
+    /// Inset shadows are skipped; paint those with [`Self::paint_inset_shadows`] after the background.
+    pub fn paint_outer_drop_shadows(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        shadows: &[BoxShadow],
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        let scale_factor = self.scale_factor();
+        let content_mask = self.snapped_content_mask();
+        let opacity = self.element_opacity();
+        let cutout_bounds = self.cover_bounds(bounds);
+        let cutout_corner_radii = corner_radii.scale(scale_factor);
+        for shadow in shadows {
+            if shadow.inset {
+                continue;
+            }
+            let shape_bounds =
+                self.cover_bounds((bounds + shadow.offset).dilate(shadow.spread_radius));
+            if shape_bounds.is_empty() {
+                continue;
+            }
+            let blur_radius = shadow.blur_radius.scale(scale_factor);
+            self.rendered_frame.insert_primitive(Shadow {
+                order: 0,
+                blur_radius,
+                // Leave room for the tail of the blur.
+                bounds: shape_bounds.dilate(blur_radius * 3.),
+                content_mask,
+                corner_radii: Corners::default(),
+                color: shadow.color.opacity(opacity),
+                shape_bounds,
+                shape_corner_radii: corner_radii.scale(scale_factor),
+                inset: false.into(),
+                cutout: true.into(),
+                cutout_bounds,
+                cutout_corner_radii,
             });
         }
     }
@@ -5549,7 +5596,9 @@ impl Window {
                 shape_bounds: self.cover_bounds(hole),
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 inset: true.into(),
-                pad: 0,
+                cutout: false.into(),
+                cutout_bounds: Bounds::default(),
+                cutout_corner_radii: Corners::default(),
             });
         }
     }
@@ -12053,6 +12102,33 @@ mod tests {
                     assert_eq!(hole.origin.y.0.fract(), 0., "{message}");
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn test_paint_outer_drop_shadows_sets_cutout_and_skips_inset(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(40.)));
+            let radii = Corners::all(px(8.));
+            let drop = crate::BoxShadow::new(px(2.), px(4.), crate::red())
+                .blur_radius(px(6.))
+                .spread_radius(px(1.));
+            let inset = crate::BoxShadow::new(px(0.), px(0.), crate::blue())
+                .blur_radius(px(4.))
+                .inset();
+
+            window.clear_painted_scene();
+            window.paint_outer_drop_shadows(bounds, radii, &[drop, inset]);
+            let scale = window.scale_factor();
+            let expected_cutout_bounds = window.cover_bounds(bounds);
+            let shadows = &window.flatten_painted_scene().shadows;
+            assert_eq!(shadows.len(), 1);
+
+            let painted = &shadows[0];
+            assert_eq!(painted.inset, false.into());
+            assert_eq!(painted.cutout, true.into());
+            assert_eq!(painted.cutout_bounds, expected_cutout_bounds);
+            assert_eq!(painted.cutout_corner_radii, radii.scale(scale));
         });
     }
 
