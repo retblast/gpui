@@ -6,7 +6,6 @@ use gpui::{
     ProjectivePass, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
     quad_depth_scale,
 };
-use wgpu::util::DeviceExt as _;
 use gpui_util::collections::FxHashMap;
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
@@ -17,6 +16,7 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use wgpu::util::DeviceExt as _;
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -3418,7 +3418,7 @@ mod tests {
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
         assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
-        assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<Shadow>(), 36 * 4);
         assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);
         assert_eq!(std::mem::size_of::<PathCurve>(), 10 * 4);
         assert_eq!(std::mem::size_of::<PathPaint>(), 28 * 4);

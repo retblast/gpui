@@ -137,8 +137,7 @@ impl Scene {
 
     pub(crate) fn pop_projective_layer(&mut self) {
         self.projective_depth -= 1;
-        self.paint_operations
-            .push(ProjectiveOp::EndProjectiveLayer);
+        self.paint_operations.push(ProjectiveOp::EndProjectiveLayer);
     }
 
     /// Record a projective group in an off-screen scene.
