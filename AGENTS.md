@@ -10,6 +10,19 @@ R-suite changes live on the `meniscus` branch, which the weekly sync workflow
 rebases onto upstream `main`. Commit fork-specific work to `meniscus` or open
 pull requests against `meniscus`; do not put it on `main`.
 
+## wgpu fork (DMA-BUF import)
+
+DMA-BUF texture import goes through a local wgpu fork at
+`~/Documents/SoftwareDevelopment/wgpu`, branch `meniscus`, based on
+wgpu `v31.0.1`. wgpu 31 has no public DMA-BUF import entry point;
+the fork exposes wgpu-hal's existing internal import. GPUI's side
+is the `DmabufImporter` seam in
+`crates/gpui_renderer_wgpu/src/wgpu_atlas.rs`. Do not work around
+this with ash or a second Vulkan pipeline in GPUI, and do not float
+the wgpu pin: pin a specific `meniscus` revision and re-verify after
+every weekly sync of the wgpu fork. The fork is local only until
+its GitHub fork is created.
+
 ## Public API and dependencies
 
 - When a bug lives in a dependency (wgpu, Swash, cosmic-text, ...), fix or
