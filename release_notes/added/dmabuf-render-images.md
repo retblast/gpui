@@ -1,0 +1,1 @@
+gpui: Add `RenderImage::from_dmabuf` for DMA-BUF-backed images on Linux, with a dedicated-texture store in the wgpu atlas that keeps them out of the CPU atlas. Import currently goes through a `DmabufImporter` seam; the default importer returns a typed error because wgpu 31 has no public DMA-BUF import API.

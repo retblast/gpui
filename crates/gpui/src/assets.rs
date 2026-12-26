@@ -177,6 +177,167 @@ impl BgraImage {
     }
 }
 
+/// Owning DMA-BUF file descriptor.
+///
+/// On Unix this wraps `std::os::unix::io::OwnedFd`. On other platforms
+/// DMA-BUFs do not exist and the wrapper carries no descriptor.
+pub struct DmabufFd(
+    #[cfg(unix)] pub std::os::unix::io::OwnedFd,
+    #[cfg(not(unix))] pub (),
+);
+
+#[cfg(unix)]
+impl DmabufFd {
+    /// Take ownership of a DMA-BUF file descriptor.
+    pub fn new(fd: std::os::unix::io::OwnedFd) -> Self {
+        Self(fd)
+    }
+}
+
+impl fmt::Debug for DmabufFd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DmabufFd").finish_non_exhaustive()
+    }
+}
+
+/// DRM pixel format of a DMA-BUF image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DmabufFormat {
+    /// `DRM_FORMAT_XRGB8888`; the X channel is ignored.
+    Xrgb8888,
+    /// `DRM_FORMAT_XBGR8888`; the X channel is ignored.
+    Xbgr8888,
+    /// `DRM_FORMAT_ARGB8888`.
+    Argb8888,
+    /// `DRM_FORMAT_ABGR8888`.
+    Abgr8888,
+}
+
+impl DmabufFormat {
+    /// Bytes per pixel. All supported formats are 32-bit.
+    pub const fn bytes_per_pixel(self) -> u32 {
+        4
+    }
+}
+
+/// One plane of a DMA-BUF image.
+pub struct DmabufPlane {
+    /// Owning DMA-BUF file descriptor for this plane.
+    pub fd: DmabufFd,
+    /// Byte offset of the plane in the buffer.
+    pub offset: u64,
+    /// Row stride in bytes.
+    pub stride: u32,
+}
+
+impl fmt::Debug for DmabufPlane {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DmabufPlane")
+            .field("offset", &self.offset)
+            .field("stride", &self.stride)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An externally produced DMA-BUF texture, ready for zero-copy import.
+///
+/// The caller transfers ownership of every plane fd (and of `fence`, if
+/// present) to GPUI. The importer duplicates each fd before handing it to
+/// the GPU and closes its copy after import; the caller's originals are
+/// closed when this value is dropped. A sync fence, when supplied, must
+/// signal before the buffer contents are ready; the importer waits on it
+/// before sampling. The producer must not rewrite the buffer until the
+/// imported texture has been presented.
+pub struct DmabufImage {
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Pixel format of the buffer.
+    pub format: DmabufFormat,
+    /// Planes, in DRM plane order.
+    pub planes: Vec<DmabufPlane>,
+    /// DRM format modifier (`DRM_FORMAT_MOD_*`).
+    pub modifier: u64,
+    /// Optional sync-file fence for production of the buffer.
+    pub fence: Option<DmabufFd>,
+}
+
+impl fmt::Debug for DmabufImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DmabufImage")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("format", &self.format)
+            .field("plane_count", &self.planes.len())
+            .field("modifier", &self.modifier)
+            .field("has_fence", &self.fence.is_some())
+            .finish()
+    }
+}
+
+impl DmabufImage {
+    /// Single-plane image, the common case for opaque 32-bit frames.
+    pub fn single_plane(
+        fd: DmabufFd,
+        width: u32,
+        height: u32,
+        format: DmabufFormat,
+        stride: u32,
+        modifier: u64,
+        fence: Option<DmabufFd>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            format,
+            planes: vec![DmabufPlane {
+                fd,
+                offset: 0,
+                stride,
+            }],
+            modifier,
+            fence,
+        }
+    }
+}
+
+/// Why a DMA-BUF image was rejected. Callers can fall back to a CPU frame
+/// on any of these; none of them panics.
+#[derive(Debug, thiserror::Error)]
+pub enum DmabufImportError {
+    /// Only Linux supports DMA-BUFs.
+    #[error("DMA-BUF import is only supported on Linux")]
+    UnsupportedPlatform,
+    /// Width or height was zero.
+    #[error("DMA-BUF image has zero width or height")]
+    ZeroSize,
+    /// The image declared no planes.
+    #[error("DMA-BUF image has no planes")]
+    NoPlanes,
+    /// A plane stride was smaller than one row of pixels.
+    #[error(
+        "DMA-BUF plane stride {stride} is smaller than width {width} * {bytes_per_pixel} bytes"
+    )]
+    StrideTooSmall {
+        /// The offending plane stride.
+        stride: u32,
+        /// The image width.
+        width: u32,
+        /// Bytes per pixel for the format.
+        bytes_per_pixel: u32,
+    },
+    /// Modifier was `DRM_FORMAT_MOD_INVALID`.
+    #[error("DMA-BUF format modifier is DRM_FORMAT_MOD_INVALID")]
+    InvalidModifier,
+    /// Format or modifier is not accepted by this backend.
+    #[error("unsupported DMA-BUF format or modifier for this backend")]
+    UnsupportedFormatOrModifier,
+    /// Backend only imports single-plane images.
+    #[error("multi-plane DMA-BUF images are not supported by this backend")]
+    MultiPlaneUnsupported,
+}
+
 /// One full image and its playback duration.
 #[derive(Clone, Debug)]
 pub struct ImageFrame {
@@ -216,6 +377,9 @@ pub struct RenderImage {
     /// rasterized again at the size it is painted at.
     pub(crate) svg: Option<Arc<ParsedSvg>>,
     data: SmallVec<[ImageFrame; 1]>,
+    /// DMA-BUF source, when this image has no CPU pixels. Kept out of the
+    /// atlas; backends import it as a dedicated texture.
+    dmabuf: Option<Arc<DmabufImage>>,
 }
 
 impl PartialEq for RenderImage {
@@ -225,6 +389,7 @@ impl PartialEq for RenderImage {
             scale_factor: _,
             svg: _,
             data: _,
+            dmabuf: _,
         } = self;
         *id == other.id
     }
@@ -244,7 +409,67 @@ impl RenderImage {
             scale_factor: 1.0,
             svg: None,
             data,
+            dmabuf: None,
         }
+    }
+
+    /// Create an image backed by an externally produced DMA-BUF, with no
+    /// CPU pixel copy. Validates dimensions, planes, stride and modifier;
+    /// format/modifier support that depends on the compositor feedback or
+    /// GPU is checked again at import time by the backend.
+    pub fn from_dmabuf(image: DmabufImage) -> Result<Self, DmabufImportError> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = image;
+            return Err(DmabufImportError::UnsupportedPlatform);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if image.width == 0 || image.height == 0 {
+                return Err(DmabufImportError::ZeroSize);
+            }
+            if image.planes.is_empty() {
+                return Err(DmabufImportError::NoPlanes);
+            }
+            // DRM_FORMAT_MOD_INVALID: the producer did not report a modifier.
+            if image.modifier == u64::MAX {
+                return Err(DmabufImportError::InvalidModifier);
+            }
+            let min_stride = image
+                .width
+                .checked_mul(image.format.bytes_per_pixel())
+                .ok_or(DmabufImportError::StrideTooSmall {
+                    stride: 0,
+                    width: image.width,
+                    bytes_per_pixel: image.format.bytes_per_pixel(),
+                })?;
+            for plane in &image.planes {
+                if plane.stride < min_stride {
+                    return Err(DmabufImportError::StrideTooSmall {
+                        stride: plane.stride,
+                        width: image.width,
+                        bytes_per_pixel: image.format.bytes_per_pixel(),
+                    });
+                }
+            }
+            Ok(Self {
+                id: ImageId::next(),
+                scale_factor: 1.0,
+                svg: None,
+                data: SmallVec::new(),
+                dmabuf: Some(Arc::new(image)),
+            })
+        }
+    }
+
+    /// The DMA-BUF backing this image, if any.
+    pub fn dmabuf(&self) -> Option<&DmabufImage> {
+        self.dmabuf.as_deref()
+    }
+
+    /// Whether this image is backed by a DMA-BUF rather than CPU pixels.
+    pub fn is_dmabuf(&self) -> bool {
+        self.dmabuf.is_some()
     }
 
     #[cfg(test)]
@@ -261,6 +486,15 @@ impl RenderImage {
 
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
+        if let Some(dmabuf) = &self.dmabuf {
+            if frame_index == 0 {
+                return crate::size(
+                    DevicePixels(dmabuf.width as i32),
+                    DevicePixels(dmabuf.height as i32),
+                );
+            }
+            return Size::default();
+        }
         self.data
             .get(frame_index)
             .map(ImageFrame::size)
@@ -283,7 +517,11 @@ impl RenderImage {
 
     /// Get the number of frames for this image.
     pub fn frame_count(&self) -> usize {
-        self.data.len()
+        if self.dmabuf.is_some() {
+            1
+        } else {
+            self.data.len()
+        }
     }
 }
 
@@ -291,7 +529,8 @@ impl fmt::Debug for RenderImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImageData")
             .field("id", &self.id)
-            .field("size", &self.data.first().map(ImageFrame::size))
+            .field("size", &self.size(0))
+            .field("dmabuf", &self.dmabuf.as_ref().map(|_| "DmabufImage"))
             .finish()
     }
 }
@@ -315,6 +554,74 @@ mod tests {
         for (width, height, len) in [(0, 1, 0), (1, 1, 3), (1, 1, 5), (u32::MAX, u32::MAX, 4)] {
             assert!(ImageFrame::from_bgra(width, height, vec![0; len], Duration::ZERO).is_err());
         }
+    }
+
+    #[cfg(all(unix, target_os = "linux", test))]
+    fn test_dmabuf_fd() -> DmabufFd {
+        use std::os::unix::io::FromRawFd;
+        // SAFETY: libc::open returns a valid fd on success, checked below.
+        let raw = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        assert!(raw >= 0);
+        DmabufFd::new(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(raw) })
+    }
+
+    #[cfg(all(unix, target_os = "linux", test))]
+    #[test]
+    fn dmabuf_image_validates_and_reports_size() {
+        let image = DmabufImage::single_plane(
+            test_dmabuf_fd(),
+            4,
+            2,
+            DmabufFormat::Xrgb8888,
+            16,
+            0x30313000_30303000, // DRM_FORMAT_MOD_LINEAR
+            None,
+        );
+        let render = RenderImage::from_dmabuf(image).unwrap();
+        assert!(render.is_dmabuf());
+        assert_eq!(render.frame_count(), 1);
+        assert_eq!(render.size(0), size(DevicePixels(4), DevicePixels(2)));
+        assert_eq!(render.size(1), Size::default());
+        assert!(render.as_bytes(0).is_none());
+    }
+
+    #[cfg(all(unix, target_os = "linux", test))]
+    #[test]
+    fn dmabuf_image_rejects_bad_geometry() {
+        let make = |width, stride, modifier| {
+            DmabufImage::single_plane(
+                test_dmabuf_fd(),
+                width,
+                2,
+                DmabufFormat::Argb8888,
+                stride,
+                modifier,
+                None,
+            )
+        };
+        assert!(matches!(
+            RenderImage::from_dmabuf(make(0, 16, 0)),
+            Err(DmabufImportError::ZeroSize)
+        ));
+        assert!(matches!(
+            RenderImage::from_dmabuf(make(4, 15, 0)),
+            Err(DmabufImportError::StrideTooSmall { .. })
+        ));
+        assert!(matches!(
+            RenderImage::from_dmabuf(make(4, 16, u64::MAX)),
+            Err(DmabufImportError::InvalidModifier)
+        ));
+        assert!(matches!(
+            RenderImage::from_dmabuf(DmabufImage {
+                width: 4,
+                height: 2,
+                format: DmabufFormat::Argb8888,
+                planes: vec![],
+                modifier: 0,
+                fence: None,
+            }),
+            Err(DmabufImportError::NoPlanes)
+        ));
     }
 
     #[test]

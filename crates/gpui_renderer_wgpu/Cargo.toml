@@ -33,12 +33,14 @@ bytemuck.workspace = true
 cosmic-text = { version = "0.19.0", features = ["peniko"] }
 etagere.workspace = true
 itertools.workspace = true
+libc.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 profiling.workspace = true
 raw-window-handle.workspace = true
 smallvec.workspace = true
 swash.workspace = true
+thiserror.workspace = true
 unicode-bidi.workspace = true
 unicode-script.workspace = true
 unicode-segmentation.workspace = true

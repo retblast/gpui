@@ -50,6 +50,8 @@ struct ReclaimPollState {
 pub struct WgpuAtlas {
     state: RefCell<AtlasState<WgpuAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
+    dmabuf: RefCell<DmabufTextureStore>,
+    dmabuf_importer: Arc<dyn DmabufImporter>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -84,6 +86,148 @@ pub struct WgpuTextureInfo {
     pub generation: u64,
 }
 
+/// Why a DMA-BUF import into wgpu failed. Typed so callers can fall back
+/// to a CPU frame instead of panicking.
+#[derive(Debug, thiserror::Error)]
+pub enum WgpuDmabufError {
+    #[error("DMA-BUF import requires a Linux wgpu backend")]
+    UnsupportedPlatform,
+    #[error("DMA-BUF image has zero width or height")]
+    ZeroSize,
+    #[error("DMA-BUF image has no planes")]
+    NoPlanes,
+    #[error("multi-plane DMA-BUF images are not supported")]
+    MultiPlaneUnsupported,
+    #[error("unsupported DMA-BUF format or modifier: {0}")]
+    UnsupportedFormatOrModifier(String),
+    #[error("the installed wgpu version has no public DMA-BUF import entry point")]
+    UnsupportedBackend,
+    #[error("DMA-BUF import failed: {0}")]
+    ImportFailed(String),
+}
+
+/// Imports a DMA-BUF as a dedicated `wgpu::Texture`, bypassing the atlas
+/// and `queue.write_texture`.
+///
+/// Implementations must duplicate each plane fd before handing it to the
+/// GPU, wait on the sync fence (if any) before sampling, and close their
+/// duplicates after import. The `DmabufImage` handed in is borrowed; the
+/// importer must not retain fds from it beyond the call.
+pub trait DmabufImporter: Send + Sync + 'static {
+    fn import(
+        &self,
+        device: &wgpu::Device,
+        image: &gpui::DmabufImage,
+    ) -> Result<wgpu::Texture, WgpuDmabufError>;
+}
+
+/// Default importer: wgpu 31.0.1 exposes no public DMA-BUF import API.
+/// The Vulkan HAL has an internal `texture_from_dmabuf_fd`, but it is not
+/// reachable through `wgpu::Device`, so importing would require forking
+/// wgpu or driving Vulkan directly. Until then, installs a typed error
+/// rather than a silent CPU fallback or a fake texture.
+pub struct NoDmabufImporter;
+
+impl DmabufImporter for NoDmabufImporter {
+    fn import(
+        &self,
+        _device: &wgpu::Device,
+        _image: &gpui::DmabufImage,
+    ) -> Result<wgpu::Texture, WgpuDmabufError> {
+        Err(WgpuDmabufError::UnsupportedBackend)
+    }
+}
+
+pub struct DmabufTextureInfo {
+    pub view: wgpu::TextureView,
+    /// Incremented on every import for the same [`gpui::ImageId`], so a
+    /// new frame retires (drops) the previous texture.
+    pub generation: u64,
+    pub format: wgpu::TextureFormat,
+    pub size: Size<DevicePixels>,
+}
+
+struct DmabufTextureStore {
+    textures: FxHashMap<gpui::ImageId, (wgpu::Texture, DmabufTextureInfo)>,
+    next_generation: u64,
+}
+
+impl DmabufTextureStore {
+    fn insert(
+        &mut self,
+        id: gpui::ImageId,
+        texture: wgpu::Texture,
+        format: wgpu::TextureFormat,
+        size: Size<DevicePixels>,
+    ) -> DmabufTextureInfo {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let info = DmabufTextureInfo {
+            view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            generation: self.next_generation,
+            format,
+            size,
+        };
+        // Replacing the entry drops the previous texture.
+        self.textures.insert(id, (texture, info));
+        self.textures
+            .get(&id)
+            .map(|(_, info)| DmabufTextureInfo {
+                view: info.view.clone(),
+                generation: info.generation,
+                format: info.format,
+                size: info.size,
+            })
+            .expect("just inserted")
+    }
+}
+
+fn dmabuf_format_to_wgpu(format: gpui::DmabufFormat) -> wgpu::TextureFormat {
+    match format {
+        gpui::DmabufFormat::Xrgb8888 | gpui::DmabufFormat::Argb8888 => {
+            wgpu::TextureFormat::Rgba8Unorm
+        }
+        gpui::DmabufFormat::Xbgr8888 | gpui::DmabufFormat::Abgr8888 => {
+            wgpu::TextureFormat::Bgra8Unorm
+        }
+    }
+}
+
+fn validate_dmabuf(image: &gpui::DmabufImage) -> Result<wgpu::TextureFormat, WgpuDmabufError> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = image;
+        return Err(WgpuDmabufError::UnsupportedPlatform);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if image.width == 0 || image.height == 0 {
+            return Err(WgpuDmabufError::ZeroSize);
+        }
+        if image.planes.is_empty() {
+            return Err(WgpuDmabufError::NoPlanes);
+        }
+        if image.planes.len() != 1 {
+            return Err(WgpuDmabufError::MultiPlaneUnsupported);
+        }
+        if image.modifier == u64::MAX {
+            return Err(WgpuDmabufError::UnsupportedFormatOrModifier(
+                "DRM_FORMAT_MOD_INVALID".to_owned(),
+            ));
+        }
+        // Only the linear modifier is accepted unconditionally; tiled
+        // modifiers need device-specific feedback, which this store does
+        // not have. Callers must negotiate modifiers via
+        // zwp_linux_dmabuf_feedback_v1 before constructing the image.
+        if image.modifier != 0x30313000_30303000 {
+            return Err(WgpuDmabufError::UnsupportedFormatOrModifier(format!(
+                "modifier {:#x} not negotiated as linear",
+                image.modifier
+            )));
+        }
+        Ok(dmabuf_format_to_wgpu(image.format))
+    }
+}
+
 impl WgpuAtlas {
     pub fn new(
         device: Arc<wgpu::Device>,
@@ -108,6 +252,11 @@ impl WgpuAtlas {
         WgpuAtlas {
             state: RefCell::new(state),
             glyphs_invalidated,
+            dmabuf: RefCell::new(DmabufTextureStore {
+                textures: FxHashMap::default(),
+                next_generation: 0,
+            }),
+            dmabuf_importer: Arc::new(NoDmabufImporter),
         }
     }
 
@@ -121,6 +270,51 @@ impl WgpuAtlas {
 
     pub fn before_frame(&self) {
         self.state.borrow_mut().backend.flush_uploads();
+    }
+
+    /// Install the DMA-BUF importer. Defaults to [`NoDmabufImporter`].
+    pub fn set_dmabuf_importer(&mut self, importer: Arc<dyn DmabufImporter>) {
+        self.dmabuf_importer = importer;
+    }
+
+    /// Import a DMA-BUF as a dedicated texture, outside the atlas. A
+    /// new import for the same `image_id` retires the previous texture.
+    /// Never uploads CPU pixels.
+    pub fn insert_dmabuf(
+        &self,
+        image_id: gpui::ImageId,
+        image: &gpui::DmabufImage,
+    ) -> Result<DmabufTextureInfo, WgpuDmabufError> {
+        let format = validate_dmabuf(image)?;
+        let texture = self
+            .dmabuf_importer
+            .import(&self.state.borrow().backend.device, image)?;
+        Ok(self.dmabuf.borrow_mut().insert(
+            image_id,
+            texture,
+            format,
+            Size {
+                width: DevicePixels(image.width as i32),
+                height: DevicePixels(image.height as i32),
+            },
+        ))
+    }
+
+    pub fn get_dmabuf_texture(&self, image_id: gpui::ImageId) -> Option<DmabufTextureInfo> {
+        self.dmabuf
+            .borrow()
+            .textures
+            .get(&image_id)
+            .map(|(_, info)| DmabufTextureInfo {
+                view: info.view.clone(),
+                generation: info.generation,
+                format: info.format,
+                size: info.size,
+            })
+    }
+
+    pub fn remove_dmabuf(&self, image_id: gpui::ImageId) {
+        self.dmabuf.borrow_mut().textures.remove(&image_id);
     }
 
     pub fn take_dropped_textures(&self) -> bool {
@@ -1003,6 +1197,90 @@ mod tests {
         let pending_uploads = &atlas.state.borrow().backend.pending_uploads;
         assert_eq!(pending_uploads.len(), 1);
         assert!(pending_uploads.contains_key(&(keeper_tile.texture_id, keeper_tile.tile_id.0)));
+        Ok(())
+    }
+
+    struct FakeDmabufImporter;
+
+    impl DmabufImporter for FakeDmabufImporter {
+        fn import(
+            &self,
+            device: &wgpu::Device,
+            image: &gpui::DmabufImage,
+        ) -> Result<wgpu::Texture, WgpuDmabufError> {
+            // Test-only stand-in: proves the dedicated store retires old
+            // textures. Real importers use the Vulkan HAL entry point.
+            Ok(device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: image.width,
+                    height: image.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: dmabuf_format_to_wgpu(image.format),
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+            }))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn test_dmabuf_image() -> gpui::DmabufImage {
+        use std::os::unix::io::FromRawFd;
+        // SAFETY: libc::open returns a valid fd on success, checked below.
+        let raw = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        assert!(raw >= 0);
+        gpui::DmabufImage::single_plane(
+            gpui::DmabufFd::new(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(raw) }),
+            4,
+            2,
+            gpui::DmabufFormat::Xrgb8888,
+            16,
+            0x30313000_30303000,
+            None,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_import_is_dedicated_and_retires_previous_generation() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let mut atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        atlas.set_dmabuf_importer(Arc::new(FakeDmabufImporter));
+        let id = ImageId(42);
+        let first = atlas.insert_dmabuf(id, &test_dmabuf_image())?;
+        assert_eq!(first.format, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(
+            first.size,
+            Size {
+                width: DevicePixels(4),
+                height: DevicePixels(2)
+            }
+        );
+        let second = atlas.insert_dmabuf(id, &test_dmabuf_image())?;
+        assert!(second.generation > first.generation);
+        assert_eq!(
+            atlas.get_dmabuf_texture(id).unwrap().generation,
+            second.generation
+        );
+        atlas.remove_dmabuf(id);
+        assert!(atlas.get_dmabuf_texture(id).is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_dmabuf_importer_returns_typed_error() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        assert!(matches!(
+            atlas.insert_dmabuf(ImageId(1), &test_dmabuf_image()),
+            Err(WgpuDmabufError::UnsupportedBackend)
+        ));
         Ok(())
     }
 
