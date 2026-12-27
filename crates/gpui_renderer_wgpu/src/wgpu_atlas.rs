@@ -1362,6 +1362,19 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn dmabuf_importer_seam_reports_installed_type() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        assert!(atlas.dmabuf_importer_is::<NoDmabufImporter>());
+        assert!(!atlas.dmabuf_importer_is::<WgpuDmabufImporter>());
+        atlas.set_dmabuf_importer(Arc::new(WgpuDmabufImporter));
+        assert!(atlas.dmabuf_importer_is::<WgpuDmabufImporter>());
+        assert!(!atlas.dmabuf_importer_is::<NoDmabufImporter>());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn default_dmabuf_importer_returns_typed_error() -> anyhow::Result<()> {
         let (device, queue) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
