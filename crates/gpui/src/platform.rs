@@ -1493,6 +1493,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
+    /// Whether the platform can blur the area behind this window through
+    /// a compositor protocol (ext-background-effect, kde-blur, or a
+    /// material manager). Default: no compositor blur.
+    fn supports_compositor_blur(&self) -> bool {
+        false
+    }
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
     fn show_window_menu(&self, _position: Point<Pixels>) {}

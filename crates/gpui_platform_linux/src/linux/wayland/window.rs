@@ -2037,6 +2037,13 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().maximized
     }
 
+    fn supports_compositor_blur(&self) -> bool {
+        let state = self.borrow();
+        state.globals.background_effects_manager.is_some()
+            || state.globals.kde_blur_manager.is_some()
+            || state.globals.material_manager.is_some()
+    }
+
     fn window_bounds(&self) -> WindowBounds {
         let state = self.borrow();
         if state.fullscreen {
