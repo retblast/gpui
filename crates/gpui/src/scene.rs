@@ -103,6 +103,10 @@ pub struct Scene {
     paint_operations: Vec<ProjectiveOp>,
     projective_depth: usize,
     has_projective_layers: bool,
+    /// Bumped by `finish` on every paint, so backends can skip committing
+    /// a layer whose scene did not change. Not bumped by
+    /// `advance_animations`, which mutates poses in place.
+    revision: u64,
 }
 
 #[expect(missing_docs)]
@@ -126,6 +130,16 @@ impl Scene {
         self.paint_operations.clear();
         self.projective_depth = 0;
         self.has_projective_layers = false;
+        self.revision = 0;
+    }
+
+    /// Structural revision of this scene, bumped once per `finish`.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn has_animations(&self) -> bool {
+        !self.animations.is_empty()
     }
 
     pub(crate) fn push_projective_layer(&mut self, layer: ProjectiveLayer) {
@@ -448,6 +462,7 @@ impl Scene {
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
 
+        self.revision = self.revision.wrapping_add(1);
         // Sorting moved the sprites, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
             for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
@@ -1530,6 +1545,19 @@ impl From<PaintedPath> for Primitive {
 mod tests {
     use super::*;
     use crate::{point, size};
+
+    #[test]
+    fn revision_bumps_once_per_finish() {
+        let mut scene = Scene::default();
+        assert_eq!(scene.revision(), 0);
+        assert!(!scene.has_animations());
+        scene.finish();
+        assert_eq!(scene.revision(), 1);
+        scene.clear();
+        assert_eq!(scene.revision(), 0);
+        scene.finish();
+        assert_eq!(scene.revision(), 1);
+    }
 
     fn square(x: f32) -> Bounds<ScaledPixels> {
         Bounds {

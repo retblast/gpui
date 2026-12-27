@@ -131,6 +131,9 @@ pub(super) struct WaylandWindowState {
     /// separately so a base and an overlay can carry different regions.
     compositor_regions_by_layer: [Vec<CompositorRegion>; 2],
     compositor_regions_dirty: bool,
+    /// Last `Scene::revision` committed per layer; `None` before the first
+    /// commit of that layer.
+    last_committed_revisions: [Option<u64>; 2],
     cursor_light: Option<Point<Pixels>>,
     buffer_scale: i32,
     title: String,
@@ -696,6 +699,7 @@ impl WaylandWindowState {
             compositor_layer_split: CompositorLayerSplit::default(),
             compositor_regions_by_layer: [Vec::new(), Vec::new()],
             compositor_regions_dirty: false,
+            last_committed_revisions: [None, None],
             cursor_light: None,
             buffer_scale: 1,
             title: title.to_string(),
@@ -801,12 +805,14 @@ impl WaylandWindowState {
             renderer,
         });
         self.apply_overlay_input_region();
+        self.last_committed_revisions[CompositorLayer::Overlay.index()] = None;
     }
 
     fn disable_overlay(&mut self) {
         let Some(mut overlay) = self.overlay.take() else {
             return;
         };
+        self.last_committed_revisions[CompositorLayer::Overlay.index()] = None;
         overlay.renderer.destroy();
         overlay.subsurface.destroy();
         if let Some(viewport) = overlay.viewport.take() {
@@ -1091,6 +1097,28 @@ impl WaylandWindow {
             state.sync_compositor_regions(CompositorLayer::Overlay);
         }
 
+        // Skip committing a layer whose scene is unchanged and that has
+        // no animations to advance in place.
+        let layer_unchanged = |revision: u64, animations: bool, layer: CompositorLayer| {
+            !animations && state.last_committed_revisions[layer.index()] == Some(revision)
+        };
+        let overlay_unchanged = overlay.is_some_and(|scene| {
+            layer_unchanged(
+                scene.revision(),
+                scene.has_animations(),
+                CompositorLayer::Overlay,
+            )
+        });
+        if layer_unchanged(
+            base.revision(),
+            base.has_animations(),
+            CompositorLayer::Base,
+        ) && overlay_unchanged
+        {
+            state.redraw_requested = false;
+            return gpui::DrawOutcome::Presented;
+        }
+
         // Surface state changed during this GPUI tick is included in this presentation.
         state.redraw_requested = false;
         if state.pending_frame_callback.is_none() {
@@ -1099,8 +1127,12 @@ impl WaylandWindow {
         }
 
         let mut overlay_needs_redraw = false;
-        if let (Some(scene), Some(overlay)) = (overlay, state.overlay.as_mut()) {
+        if let (Some(scene), Some(overlay)) = (overlay, state.overlay.as_mut())
+            && !overlay_unchanged
+        {
             let presented = overlay.renderer.draw(scene);
+            state.last_committed_revisions[CompositorLayer::Overlay.index()] =
+                Some(scene.revision());
             overlay_needs_redraw = !presented || overlay.renderer.needs_redraw();
         }
 
@@ -1108,6 +1140,7 @@ impl WaylandWindow {
             return gpui::DrawOutcome::Presented;
         };
         let presented = renderer.draw(base);
+        state.last_committed_revisions[CompositorLayer::Base.index()] = Some(base.revision());
         if presented {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
