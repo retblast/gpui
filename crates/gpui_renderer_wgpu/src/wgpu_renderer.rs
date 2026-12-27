@@ -3412,6 +3412,14 @@ mod tests {
     }
 
     #[test]
+    fn projective_shader_is_valid_wgsl() {
+        validate_wgsl(
+            include_str!("projective.wgsl"),
+            naga::valid::Capabilities::empty(),
+        );
+    }
+
+    #[test]
     fn subpixel_storage_buffer_shader_is_valid_wgsl() {
         validate_wgsl(
             SUBPIXEL_STORAGE_BUFFER_SHADERS,
