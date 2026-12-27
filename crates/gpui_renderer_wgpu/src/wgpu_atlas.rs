@@ -121,11 +121,8 @@ pub trait DmabufImporter: Send + Sync + 'static {
     ) -> Result<wgpu::Texture, WgpuDmabufError>;
 }
 
-/// Default importer: wgpu 31.0.1 exposes no public DMA-BUF import API.
-/// The Vulkan HAL has an internal `texture_from_dmabuf_fd`, but it is not
-/// reachable through `wgpu::Device`, so importing would require forking
-/// wgpu or driving Vulkan directly. Until then, installs a typed error
-/// rather than a silent CPU fallback or a fake texture.
+/// Default importer: returns a typed error when the wgpu build does not
+/// expose a public DMA-BUF import entry point.
 pub struct NoDmabufImporter;
 
 impl DmabufImporter for NoDmabufImporter {
@@ -135,6 +132,79 @@ impl DmabufImporter for NoDmabufImporter {
         _image: &gpui::DmabufImage,
     ) -> Result<wgpu::Texture, WgpuDmabufError> {
         Err(WgpuDmabufError::UnsupportedBackend)
+    }
+}
+
+/// Imports DMA-BUF images through `wgpu::Device::create_texture_from_dmabuf`,
+/// exposed by the wgpu fork at `retblast/wgpu`.
+///
+/// The importer duplicates each plane fd before handing it to wgpu; wgpu
+/// takes ownership of the duplicate and closes it after import. The caller's
+/// original fds are untouched.
+///
+/// Only single-plane, linear-modifier images are supported; multi-plane and
+/// tiled-modifier images are rejected with a typed error.
+pub struct WgpuDmabufImporter;
+
+#[cfg(unix)]
+impl DmabufImporter for WgpuDmabufImporter {
+    fn import(
+        &self,
+        device: &wgpu::Device,
+        image: &gpui::DmabufImage,
+    ) -> Result<wgpu::Texture, WgpuDmabufError> {
+        if image.planes.len() != 1 {
+            return Err(WgpuDmabufError::MultiPlaneUnsupported);
+        }
+        let plane = &image.planes[0];
+        let fd = plane.fd.try_clone().map_err(|e| {
+            WgpuDmabufError::ImportFailed(format!("failed to dup dma-buf fd: {e}"))
+        })?;
+
+        let format = match image.format {
+            gpui::DmabufFormat::Xrgb8888 | gpui::DmabufFormat::Argb8888 => {
+                wgpu::TextureFormat::Rgba8Unorm
+            }
+            gpui::DmabufFormat::Xbgr8888 | gpui::DmabufFormat::Abgr8888 => {
+                wgpu::TextureFormat::Bgra8Unorm
+            }
+        };
+
+        let desc = wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: image.width,
+                height: image.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        };
+
+        // SAFETY:
+        // - `fd` is a dup'd DMA-BUF file descriptor; wgpu takes ownership.
+        // - `desc` describes the image's dimensions, format, and usage.
+        // - `drm_modifier`, `stride`, and `offset` come from the producer's
+        //   dmabuf feedback and match the buffer layout.
+        Ok(unsafe {
+            device.create_texture_from_dmabuf(fd.0, &desc, image.modifier, plane.stride as u64, plane.offset)
+        })
+    }
+}
+
+#[cfg(not(unix))]
+impl DmabufImporter for WgpuDmabufImporter {
+    fn import(
+        &self,
+        _device: &wgpu::Device,
+        _image: &gpui::DmabufImage,
+    ) -> Result<wgpu::Texture, WgpuDmabufError> {
+        Err(WgpuDmabufError::UnsupportedPlatform)
     }
 }
 

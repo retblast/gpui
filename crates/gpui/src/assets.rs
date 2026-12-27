@@ -192,6 +192,11 @@ impl DmabufFd {
     pub fn new(fd: std::os::unix::io::OwnedFd) -> Self {
         Self(fd)
     }
+
+    /// Duplicate the file descriptor, like `dup(2)`.
+    pub fn try_clone(&self) -> std::io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
 }
 
 impl fmt::Debug for DmabufFd {
