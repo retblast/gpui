@@ -127,8 +127,10 @@ pub(super) struct WaylandWindowState {
     pub(super) surface: wl_surface::WlSurface,
     overlay: Option<WaylandOverlay>,
     compositor_layer_split: CompositorLayerSplit,
-    compositor_regions: Vec<CompositorRegion>,
-    compositor_region_layer: CompositorLayer,
+    /// Regions per layer, indexed by `CompositorLayer::index()`. Stored
+    /// separately so a base and an overlay can carry different regions.
+    compositor_regions_by_layer: [Vec<CompositorRegion>; 2],
+    compositor_regions_dirty: bool,
     cursor_light: Option<Point<Pixels>>,
     buffer_scale: i32,
     title: String,
@@ -692,8 +694,8 @@ impl WaylandWindowState {
             surface,
             overlay: None,
             compositor_layer_split: CompositorLayerSplit::default(),
-            compositor_regions: Vec::new(),
-            compositor_region_layer: CompositorLayer::Base,
+            compositor_regions_by_layer: [Vec::new(), Vec::new()],
+            compositor_regions_dirty: false,
             cursor_light: None,
             buffer_scale: 1,
             title: title.to_string(),
@@ -840,8 +842,8 @@ impl WaylandWindowState {
         }
     }
 
-    fn sync_compositor_regions(&mut self) {
-        let target = match self.compositor_region_layer {
+    fn sync_compositor_regions(&mut self, layer: CompositorLayer) {
+        let target = match layer {
             CompositorLayer::Base => self.surface.clone(),
             CompositorLayer::Overlay => {
                 let Some(overlay) = &self.overlay else {
@@ -853,7 +855,10 @@ impl WaylandWindowState {
         let Some(manager) = self.globals.material_manager.clone() else {
             return;
         };
-        let regions = normalize_compositor_regions(&self.compositor_regions, self.bounds.size);
+        let regions = normalize_compositor_regions(
+            &self.compositor_regions_by_layer[layer.index()],
+            self.bounds.size,
+        );
         if manager.version() >= 3 {
             manager.clear_regions(&target);
             for region in &regions {
@@ -1076,6 +1081,14 @@ impl WaylandWindow {
             }
             state.redraw_requested = true;
             return gpui::DrawOutcome::Presented;
+        }
+
+        // Sync compositor regions before drawing so the requests land in
+        // the same surface commit as this frame's buffers, not the next.
+        if state.compositor_regions_dirty {
+            state.compositor_regions_dirty = false;
+            state.sync_compositor_regions(CompositorLayer::Base);
+            state.sync_compositor_regions(CompositorLayer::Overlay);
         }
 
         // Surface state changed during this GPUI tick is included in this presentation.
@@ -1356,14 +1369,27 @@ impl WaylandWindowStatePtr {
     ) {
         let mut state = self.state.borrow_mut();
         let regions = normalize_compositor_regions(regions, state.bounds.size);
-        if state.compositor_regions == regions && state.compositor_region_layer == layer {
+        if state.compositor_regions_by_layer[layer.index()] == regions {
             return;
         }
-        state.compositor_regions = regions;
-        state.compositor_region_layer = layer;
-        state.sync_compositor_regions();
+        state.compositor_regions_by_layer[layer.index()] = regions;
+        state.compositor_regions_dirty = true;
+        // A frame already pending will sync the new regions before it
+        // draws, so don't arm a redundant redraw for it.
+        let frame_pending = state.redraw_requested
+            || state.pending_frame_callback.is_some()
+            || matches!(
+                self.frame_loop.get(),
+                FrameLoop::Scheduled
+                    | FrameLoop::Ticking
+                    | FrameLoop::RescheduleRequested
+                    | FrameLoop::AwaitingCallback
+                    | FrameLoop::RetryScheduled
+            );
         drop(state);
-        self.request_redraw();
+        if !frame_pending {
+            self.request_redraw();
+        }
     }
 
     pub(crate) fn set_compositor_layer_split(&self, split: CompositorLayerSplit) {
@@ -1379,7 +1405,7 @@ impl WaylandWindowStatePtr {
         } else {
             state.disable_overlay();
         }
-        state.sync_compositor_regions();
+        state.compositor_regions_dirty = true;
         drop(state);
         self.request_redraw();
     }
@@ -1817,7 +1843,7 @@ impl WaylandWindowStatePtr {
                 renderer.update_drawable_size(device_bounds.size);
             }
             state.resize_overlay();
-            state.sync_compositor_regions();
+            state.compositor_regions_dirty = true;
             (state.bounds.size, state.scale)
         };
 
