@@ -51,7 +51,7 @@ pub struct WgpuAtlas {
     state: RefCell<AtlasState<WgpuAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
     dmabuf: RefCell<DmabufTextureStore>,
-    dmabuf_importer: Arc<dyn DmabufImporter>,
+    dmabuf_importer: RefCell<Arc<dyn DmabufImporter>>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -113,7 +113,9 @@ pub enum WgpuDmabufError {
 /// GPU, wait on the sync fence (if any) before sampling, and close their
 /// duplicates after import. The `DmabufImage` handed in is borrowed; the
 /// importer must not retain fds from it beyond the call.
-pub trait DmabufImporter: Send + Sync + 'static {
+pub trait DmabufImporter: Send + Sync + 'static + std::any::Any {
+    fn as_any(&self) -> &dyn std::any::Any;
+
     fn import(
         &self,
         device: &wgpu::Device,
@@ -126,6 +128,9 @@ pub trait DmabufImporter: Send + Sync + 'static {
 pub struct NoDmabufImporter;
 
 impl DmabufImporter for NoDmabufImporter {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
     fn import(
         &self,
         _device: &wgpu::Device,
@@ -148,6 +153,9 @@ pub struct WgpuDmabufImporter;
 
 #[cfg(unix)]
 impl DmabufImporter for WgpuDmabufImporter {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
     fn import(
         &self,
         device: &wgpu::Device,
@@ -199,6 +207,9 @@ impl DmabufImporter for WgpuDmabufImporter {
 
 #[cfg(not(unix))]
 impl DmabufImporter for WgpuDmabufImporter {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
     fn import(
         &self,
         _device: &wgpu::Device,
@@ -326,7 +337,7 @@ impl WgpuAtlas {
                 textures: FxHashMap::default(),
                 next_generation: 0,
             }),
-            dmabuf_importer: Arc::new(NoDmabufImporter),
+            dmabuf_importer: RefCell::new(Arc::new(NoDmabufImporter)),
         }
     }
 
@@ -343,8 +354,13 @@ impl WgpuAtlas {
     }
 
     /// Install the DMA-BUF importer. Defaults to [`NoDmabufImporter`].
-    pub fn set_dmabuf_importer(&mut self, importer: Arc<dyn DmabufImporter>) {
-        self.dmabuf_importer = importer;
+    pub fn set_dmabuf_importer(&self, importer: Arc<dyn DmabufImporter>) {
+        *self.dmabuf_importer.borrow_mut() = importer;
+    }
+
+    /// Test seam: returns true when the installed importer is `T`.
+    pub fn dmabuf_importer_is<T: DmabufImporter + 'static>(&self) -> bool {
+        self.dmabuf_importer.borrow().as_any().is::<T>()
     }
 
     /// Import a DMA-BUF as a dedicated texture, outside the atlas. A
@@ -356,9 +372,8 @@ impl WgpuAtlas {
         image: &gpui::DmabufImage,
     ) -> Result<DmabufTextureInfo, WgpuDmabufError> {
         let format = validate_dmabuf(image)?;
-        let texture = self
-            .dmabuf_importer
-            .import(&self.state.borrow().backend.device, image)?;
+        let importer = self.dmabuf_importer.borrow();
+        let texture = importer.import(&self.state.borrow().backend.device, image)?;
         Ok(self.dmabuf.borrow_mut().insert(
             image_id,
             texture,
@@ -1273,6 +1288,9 @@ mod tests {
     struct FakeDmabufImporter;
 
     impl DmabufImporter for FakeDmabufImporter {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
         fn import(
             &self,
             device: &wgpu::Device,

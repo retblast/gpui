@@ -1,4 +1,4 @@
-use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
+use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext, WgpuDmabufImporter};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
@@ -468,6 +468,9 @@ impl WgpuRenderer {
 
         let atlas = Rc::new(WgpuAtlas::from_context(context));
 
+        #[cfg(target_os = "linux")]
+        atlas.set_dmabuf_importer(std::sync::Arc::new(WgpuDmabufImporter));
+
         Self::new_internal(
             Some(Rc::clone(&gpu_context)),
             context,
@@ -648,6 +651,9 @@ impl WgpuRenderer {
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Rc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
+        #[cfg(target_os = "linux")]
+        atlas.set_dmabuf_importer(std::sync::Arc::new(WgpuDmabufImporter));
+
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
             Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
         // Adapter selection configures the surface with this same configuration when it
