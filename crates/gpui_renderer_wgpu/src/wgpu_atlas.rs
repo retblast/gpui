@@ -165,9 +165,10 @@ impl DmabufImporter for WgpuDmabufImporter {
             return Err(WgpuDmabufError::MultiPlaneUnsupported);
         }
         let plane = &image.planes[0];
-        let fd = plane.fd.try_clone().map_err(|e| {
-            WgpuDmabufError::ImportFailed(format!("failed to dup dma-buf fd: {e}"))
-        })?;
+        let fd = plane
+            .fd
+            .try_clone()
+            .map_err(|e| WgpuDmabufError::ImportFailed(format!("failed to dup dma-buf fd: {e}")))?;
 
         let format = match image.format {
             gpui::DmabufFormat::Xrgb8888 | gpui::DmabufFormat::Argb8888 => {
@@ -200,7 +201,13 @@ impl DmabufImporter for WgpuDmabufImporter {
         // - `drm_modifier`, `stride`, and `offset` come from the producer's
         //   dmabuf feedback and match the buffer layout.
         Ok(unsafe {
-            device.create_texture_from_dmabuf(fd.0, &desc, image.modifier, plane.stride as u64, plane.offset)
+            device.create_texture_from_dmabuf(
+                fd.0,
+                &desc,
+                image.modifier,
+                plane.stride as u64,
+                plane.offset,
+            )
         })
     }
 }
@@ -398,6 +405,16 @@ impl WgpuAtlas {
             })
     }
 
+    /// The atlas texture id for a DMA-BUF image. The index carries the
+    /// image id so the dedicated texture can be found again from a
+    /// `PrimitiveBatch` without extra bookkeeping.
+    pub fn dmabuf_texture_id(image_id: gpui::ImageId) -> Option<AtlasTextureId> {
+        u32::try_from(image_id.0).ok().map(|index| AtlasTextureId {
+            index,
+            kind: AtlasTextureKind::Dmabuf,
+        })
+    }
+
     pub fn remove_dmabuf(&self, image_id: gpui::ImageId) {
         self.dmabuf.borrow_mut().textures.remove(&image_id);
     }
@@ -553,6 +570,26 @@ impl WgpuAtlas {
 }
 
 impl PlatformAtlas for WgpuAtlas {
+    fn dmabuf_tile(
+        &self,
+        image_id: gpui::ImageId,
+        dmabuf: &gpui::DmabufImage,
+    ) -> Option<gpui::AtlasTile> {
+        let info = self.insert_dmabuf(image_id, dmabuf).ok()?;
+        let Some(texture_id) = Self::dmabuf_texture_id(image_id) else {
+            return None;
+        };
+        Some(gpui::AtlasTile {
+            texture_id,
+            tile_id: TileId(info.generation as u32),
+            padding: 0,
+            bounds: Bounds {
+                origin: Point::default(),
+                size: info.size,
+            },
+        })
+    }
+
     fn get_or_insert_svg_with(
         &self,
         key: gpui::RenderSvgParams,
@@ -574,6 +611,9 @@ impl PlatformAtlas for WgpuAtlas {
     }
 
     fn remove(&self, key: &AtlasKey) {
+        if let AtlasKey::Image(params) = key {
+            self.remove_dmabuf(params.image_id);
+        }
         #[cfg(not(target_family = "wasm"))]
         let reclaim_targets = {
             let mut state = self.state.borrow_mut();
@@ -626,6 +666,16 @@ impl PlatformAtlas for WgpuAtlas {
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
+        if texture_id.kind == AtlasTextureKind::Dmabuf {
+            return self
+                .get_dmabuf_texture(gpui::ImageId(texture_id.index as usize))
+                .map(|info| {
+                    (info.size.width.0.max(0) as usize)
+                        .saturating_mul(info.size.height.0.max(0) as usize)
+                        .saturating_mul(4)
+                })
+                .unwrap_or(0);
+        }
         self.state.borrow().texture_bytes(texture_id)
     }
 
@@ -642,6 +692,10 @@ impl AtlasBackend for WgpuAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile> {
+        // DMA-BUF images go through the dedicated store, never the CPU atlas.
+        if kind == AtlasTextureKind::Dmabuf {
+            anyhow::bail!("Dmabuf images must use insert_dmabuf, not the CPU atlas");
+        }
         let tile = self
             .allocate(size, kind, is_image)
             .context("failed to allocate")?;
@@ -731,7 +785,10 @@ impl WgpuAtlasTextures {
         };
         let format = match kind {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
-            AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
+            // Dmabuf never reaches here: insert() rejects it first.
+            AtlasTextureKind::Subpixel
+            | AtlasTextureKind::Polychrome
+            | AtlasTextureKind::Dmabuf => self.color_texture_format,
         };
         let bytes_per_pixel = match format {
             wgpu::TextureFormat::R8Unorm => 1usize,
@@ -862,6 +919,8 @@ impl ops::Index<AtlasTextureKind> for WgpuAtlasStorage {
             AtlasTextureKind::Monochrome => &self.monochrome_textures,
             AtlasTextureKind::Subpixel => &self.subpixel_textures,
             AtlasTextureKind::Polychrome => &self.polychrome_textures,
+            // Dmabuf textures live in the dedicated store, not here.
+            AtlasTextureKind::Dmabuf => unreachable!("Dmabuf textures use the dedicated store"),
         }
     }
 }
@@ -872,6 +931,7 @@ impl ops::IndexMut<AtlasTextureKind> for WgpuAtlasStorage {
             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
             AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
             AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::Dmabuf => unreachable!("Dmabuf textures use the dedicated store"),
         }
     }
 }
@@ -1337,7 +1397,7 @@ mod tests {
     #[test]
     fn dmabuf_import_is_dedicated_and_retires_previous_generation() -> anyhow::Result<()> {
         let (device, queue) = test_device_and_queue()?;
-        let mut atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
         atlas.set_dmabuf_importer(Arc::new(FakeDmabufImporter));
         let id = ImageId(42);
         let first = atlas.insert_dmabuf(id, &test_dmabuf_image())?;
@@ -1370,6 +1430,52 @@ mod tests {
         atlas.set_dmabuf_importer(Arc::new(WgpuDmabufImporter));
         assert!(atlas.dmabuf_importer_is::<WgpuDmabufImporter>());
         assert!(!atlas.dmabuf_importer_is::<NoDmabufImporter>());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_tile_binds_dedicated_texture_without_cpu_upload() -> anyhow::Result<()> {
+        use gpui::PlatformAtlas as _;
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        atlas.set_dmabuf_importer(Arc::new(FakeDmabufImporter));
+        let id = ImageId(99);
+        let first = atlas
+            .dmabuf_tile(id, &test_dmabuf_image())
+            .expect("fake importer should produce a tile");
+        assert_eq!(
+            first.texture_id,
+            WgpuAtlas::dmabuf_texture_id(id).expect("image id fits u32")
+        );
+        assert_eq!(
+            first.bounds.size,
+            Size {
+                width: DevicePixels(4),
+                height: DevicePixels(2)
+            }
+        );
+        // A fresh import retires the previous texture (new generation) and
+        // the bind-group lookup used by prepare_texture_bind_groups sees it.
+        let second = atlas
+            .dmabuf_tile(id, &test_dmabuf_image())
+            .expect("re-import should produce a tile");
+        assert!(second.tile_id.0 > first.tile_id.0);
+        assert_eq!(
+            atlas
+                .get_dmabuf_texture(id)
+                .expect("dmabuf texture")
+                .generation,
+            second.tile_id.0 as u64
+        );
+        // Missing entries are reported as None, never panicked on.
+        assert!(atlas.get_dmabuf_texture(ImageId(12345)).is_none());
+        // Removing the image key drops the dedicated texture.
+        atlas.remove(&AtlasKey::Image(gpui::RenderImageParams {
+            image_id: id,
+            frame_index: 0,
+        }));
+        assert!(atlas.get_dmabuf_texture(id).is_none());
         Ok(())
     }
 

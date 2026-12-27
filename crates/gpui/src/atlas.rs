@@ -32,6 +32,10 @@ pub enum AtlasTextureKind {
     Monochrome = 0,
     Polychrome = 1,
     Subpixel = 2,
+    /// A dedicated DMA-BUF texture. The index is the source image's
+    /// `ImageId`, so a DMA-BUF sprite never shares a bind group with an
+    /// atlas texture and never goes through the CPU atlas.
+    Dmabuf = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

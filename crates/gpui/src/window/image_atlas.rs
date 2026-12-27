@@ -300,6 +300,35 @@ impl Window {
         frame_index: usize,
         svg_size: Option<Size<DevicePixels>>,
     ) -> Result<Option<AtlasTile>> {
+        if image.is_dmabuf() {
+            // DMA-BUF images have no CPU pixels: import once as a dedicated
+            // texture via the backend, or skip the paint. Never fall back
+            // to the CPU atlas, which would upload a copy.
+            let Some(dmabuf) = image.dmabuf() else {
+                return Ok(None);
+            };
+            let params = RenderImageParams {
+                image_id: image.id,
+                frame_index,
+            };
+            let Some(tile) = self.sprite_atlas.dmabuf_tile(image.id, dmabuf) else {
+                return Ok(None);
+            };
+            if tile.bounds.is_empty() {
+                return Ok(None);
+            }
+            self.rendered_frame
+                .records
+                .push_painted_image(ImageTileKey::Frame(params));
+            self.image_atlas_cache.record_tile(
+                image,
+                ImageTileKey::Frame(params),
+                params,
+                self.sprite_atlas.as_ref(),
+                tile,
+            );
+            return Ok(Some(tile));
+        }
         let raster = svg_size.and_then(|size| self.svg_raster(image, size));
         let (key, params, tile) = match raster {
             Some(raster) => raster,

@@ -2102,7 +2102,21 @@ impl WgpuRendererCore {
             .retain(|texture_id, _| texture_ids.contains(texture_id));
 
         for texture_id in texture_ids {
-            let Some(texture_info) = self.atlas.get_texture_info(texture_id) else {
+            // DMA-BUF sprites bind their dedicated texture, imported at
+            // paint time. A missing entry means the import was dropped or
+            // failed; skip the batch, as draw_sprites already does for
+            // missing bind groups.
+            let texture_info = if texture_id.kind == gpui::AtlasTextureKind::Dmabuf {
+                self.atlas
+                    .get_dmabuf_texture(gpui::ImageId(texture_id.index as usize))
+                    .map(|info| crate::WgpuTextureInfo {
+                        view: info.view,
+                        generation: info.generation,
+                    })
+            } else {
+                self.atlas.get_texture_info(texture_id)
+            };
+            let Some(texture_info) = texture_info else {
                 self.resources_mut()
                     .atlas_texture_bind_groups
                     .remove(&texture_id);
