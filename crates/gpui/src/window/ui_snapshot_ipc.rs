@@ -106,6 +106,9 @@ pub struct UiSnapshotIpcHandle {
 impl Drop for UiSnapshotIpcHandle {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
+        if let Some(thread) = self._thread.take() {
+            let _ = thread.join();
+        }
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -149,44 +152,69 @@ pub(crate) fn start_ui_snapshot_socket(
     )>();
 
     let run = running.clone();
-    let path_clone = path.clone();
     let thread = std::thread::spawn(move || {
         while run.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let tx = tx.clone();
+                    let run_client = run.clone();
                     std::thread::spawn(move || {
                         let Ok(cloned) = stream.try_clone() else {
                             return;
                         };
-                        let reader = BufReader::new(cloned);
+                        let mut reader = BufReader::new(cloned);
                         let mut stream = stream;
-                        for line in reader.lines() {
-                            let Ok(line) = line else { break };
-                            if line.trim().is_empty() {
-                                continue;
+                        stream
+                            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+                            .ok();
+                        let mut line = String::new();
+                        loop {
+                            if !run_client.load(Ordering::SeqCst) {
+                                break;
                             }
-                            let req: UiSnapshotIpcRequest = match serde_json::from_str(&line) {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    let resp =
-                                        UiSnapshotIpcResponse::err(format!("parse error: {e}"));
-                                    if let Ok(json) = serde_json::to_string(&resp) {
+                            match reader.read_line(&mut line) {
+                                Ok(0) => break,
+                                Ok(_) => {
+                                    if line.trim().is_empty() {
+                                        line.clear();
+                                        continue;
+                                    }
+                                    let req: UiSnapshotIpcRequest =
+                                        match serde_json::from_str(&line) {
+                                            Ok(r) => r,
+                                            Err(e) => {
+                                                let resp = UiSnapshotIpcResponse::err(format!(
+                                                    "parse error: {e}"
+                                                ));
+                                                if let Ok(json) = serde_json::to_string(&resp) {
+                                                    let _ = writeln!(stream, "{json}");
+                                                    let _ = stream.flush();
+                                                }
+                                                line.clear();
+                                                continue;
+                                            }
+                                        };
+                                    let (rtx, rrx) = async_channel::unbounded();
+                                    if tx.send_blocking((req, rtx)).is_err() {
+                                        break;
+                                    }
+                                    if let Ok(resp) = rrx.recv_blocking()
+                                        && let Ok(json) = serde_json::to_string(&resp)
+                                    {
                                         let _ = writeln!(stream, "{json}");
                                         let _ = stream.flush();
                                     }
-                                    continue;
+                                    line.clear();
                                 }
-                            };
-                            let (rtx, rrx) = async_channel::unbounded();
-                            if tx.send_blocking((req, rtx)).is_err() {
-                                break;
-                            }
-                            if let Ok(resp) = rrx.recv_blocking()
-                                && let Ok(json) = serde_json::to_string(&resp)
-                            {
-                                let _ = writeln!(stream, "{json}");
-                                let _ = stream.flush();
+                                Err(ref e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    if !run_client.load(Ordering::SeqCst) {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
                             }
                         }
                     });
@@ -197,7 +225,6 @@ pub(crate) fn start_ui_snapshot_socket(
                 Err(_) => break,
             }
         }
-        let _ = std::fs::remove_file(&path_clone);
     });
 
     cx.spawn(async move |cx| {
@@ -383,5 +410,24 @@ mod tests {
             serde_json::from_str::<UiSnapshotIpcResponse>(&err_json).unwrap(),
             err
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_parse_accesskit_action_supported() {
+        assert_eq!(
+            parse_accesskit_action("Click"),
+            Some(accesskit::Action::Click)
+        );
+        assert_eq!(
+            parse_accesskit_action("increment"),
+            Some(accesskit::Action::Increment)
+        );
+        assert_eq!(
+            parse_accesskit_action("Collapse"),
+            Some(accesskit::Action::Collapse)
+        );
+        assert_eq!(parse_accesskit_action("Unknown"), None);
+        assert_eq!(parse_accesskit_action(""), None);
     }
 }

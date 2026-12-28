@@ -101,13 +101,20 @@ impl UiRect {
     }
 
     /// Converts GPUI's [`Bounds<ScaledPixels>`](crate::Bounds) into a snapshot
-    /// rect by taking the raw f32 value of each [`ScaledPixels`](crate::ScaledPixels).
-    pub fn from_scaled_pixels(bounds: Bounds<crate::ScaledPixels>) -> Self {
+    /// rect in logical pixels by dividing each value by `scale_factor`.
+    ///
+    /// A non-finite or non-positive `scale_factor` leaves the values unchanged.
+    pub fn from_scaled_pixels(bounds: Bounds<crate::ScaledPixels>, scale_factor: f32) -> Self {
+        let inv = if scale_factor.is_finite() && scale_factor > 0.0 {
+            1.0 / scale_factor
+        } else {
+            1.0
+        };
         Self {
-            x: bounds.origin.x.0,
-            y: bounds.origin.y.0,
-            width: bounds.size.width.0,
-            height: bounds.size.height.0,
+            x: bounds.origin.x.0 * inv,
+            y: bounds.origin.y.0 * inv,
+            width: bounds.size.width.0 * inv,
+            height: bounds.size.height.0 * inv,
         }
     }
 
@@ -688,7 +695,12 @@ impl UiSnapshotDiff {
 /// gradient and pattern backgrounds are reported as `None`. Border width and
 /// corner radius are taken from the top edge and top-left corner
 /// respectively.
-pub(crate) fn visual_summary_from_scene(scene: &Scene) -> UiVisualSummary {
+pub(crate) fn visual_summary_from_scene(scene: &Scene, scale_factor: f32) -> UiVisualSummary {
+    let inv = if scale_factor.is_finite() && scale_factor > 0.0 {
+        1.0 / scale_factor
+    } else {
+        1.0
+    };
     let mut quads = Vec::with_capacity(scene.quads.len().min(MAX_VISUAL_QUADS));
     for quad in scene.quads.iter().take(MAX_VISUAL_QUADS) {
         let background_kind = match quad.background.tag {
@@ -703,11 +715,11 @@ pub(crate) fn visual_summary_from_scene(scene: &Scene) -> UiVisualSummary {
             _ => None,
         };
         quads.push(UiQuadInfo {
-            bounds: UiRect::from_scaled_pixels(quad.bounds),
+            bounds: UiRect::from_scaled_pixels(quad.bounds, scale_factor),
             background,
             border_color: Some(UiColor::from_hsla(quad.border_color)),
-            border_width: quad.border_widths.top.0,
-            corner_radius: quad.corner_radii.top_left.0,
+            border_width: quad.border_widths.top.0 * inv,
+            corner_radius: quad.corner_radii.top_left.0 * inv,
             background_kind,
         });
     }
@@ -715,10 +727,10 @@ pub(crate) fn visual_summary_from_scene(scene: &Scene) -> UiVisualSummary {
     let mut shadows = Vec::with_capacity(scene.shadows.len().min(MAX_VISUAL_PRIMITIVES));
     for shadow in scene.shadows.iter().take(MAX_VISUAL_PRIMITIVES) {
         shadows.push(UiShadowInfo {
-            bounds: UiRect::from_scaled_pixels(shadow.bounds),
+            bounds: UiRect::from_scaled_pixels(shadow.bounds, scale_factor),
             color: UiColor::from_hsla(shadow.color),
-            blur_radius: shadow.blur_radius.0,
-            corner_radius: shadow.corner_radii.top_left.0,
+            blur_radius: shadow.blur_radius.0 * inv,
+            corner_radius: shadow.corner_radii.top_left.0 * inv,
             inset: shadow.inset.as_bool(),
         });
     }
@@ -726,9 +738,9 @@ pub(crate) fn visual_summary_from_scene(scene: &Scene) -> UiVisualSummary {
     let mut underlines = Vec::with_capacity(scene.underlines.len().min(MAX_VISUAL_PRIMITIVES));
     for underline in scene.underlines.iter().take(MAX_VISUAL_PRIMITIVES) {
         underlines.push(UiUnderlineInfo {
-            bounds: UiRect::from_scaled_pixels(underline.bounds),
+            bounds: UiRect::from_scaled_pixels(underline.bounds, scale_factor),
             color: UiColor::from_hsla(underline.color),
-            thickness: underline.thickness.0,
+            thickness: underline.thickness.0 * inv,
             wavy: underline.wavy.as_bool(),
         });
     }
@@ -740,7 +752,7 @@ pub(crate) fn visual_summary_from_scene(scene: &Scene) -> UiVisualSummary {
             break;
         }
         images.push(UiImageInfo {
-            bounds: UiRect::from_scaled_pixels(sprite.bounds),
+            bounds: UiRect::from_scaled_pixels(sprite.bounds, scale_factor),
             kind: "monochrome".to_string(),
         });
         image_remaining -= 1;
@@ -750,7 +762,7 @@ pub(crate) fn visual_summary_from_scene(scene: &Scene) -> UiVisualSummary {
             break;
         }
         images.push(UiImageInfo {
-            bounds: UiRect::from_scaled_pixels(sprite.bounds),
+            bounds: UiRect::from_scaled_pixels(sprite.bounds, scale_factor),
             kind: "subpixel".to_string(),
         });
         image_remaining -= 1;
@@ -760,7 +772,7 @@ pub(crate) fn visual_summary_from_scene(scene: &Scene) -> UiVisualSummary {
             break;
         }
         images.push(UiImageInfo {
-            bounds: UiRect::from_scaled_pixels(sprite.bounds),
+            bounds: UiRect::from_scaled_pixels(sprite.bounds, scale_factor),
             kind: "polychrome".to_string(),
         });
         image_remaining -= 1;
@@ -770,7 +782,7 @@ pub(crate) fn visual_summary_from_scene(scene: &Scene) -> UiVisualSummary {
     for native_view in scene.native_views.iter().take(MAX_VISUAL_PRIMITIVES) {
         native_views.push(UiNativeViewInfo {
             id: native_view.id.as_u64().to_string(),
-            bounds: UiRect::from_scaled_pixels(native_view.bounds),
+            bounds: UiRect::from_scaled_pixels(native_view.bounds, scale_factor),
         });
     }
 
@@ -1362,7 +1374,7 @@ mod tests {
             background: Hsla::default(),
         });
 
-        let summary = visual_summary_from_scene(&scene);
+        let summary = visual_summary_from_scene(&scene, 1.0);
         assert_eq!(summary.quad_count, 1);
         assert_eq!(summary.quads.len(), 1);
         let quad = &summary.quads[0];
@@ -1453,9 +1465,64 @@ mod tests {
             corner_radii: Default::default(),
             border_widths: Default::default(),
         });
-        let pattern_summary = visual_summary_from_scene(&pattern_scene);
+        let pattern_summary = visual_summary_from_scene(&pattern_scene, 1.0);
         assert_eq!(pattern_summary.quad_count, 1);
         assert_eq!(pattern_summary.quads[0].background_kind, "pattern_slash");
         assert!(pattern_summary.quads[0].background.is_none());
+
+        // HiDPI: all primitives are reported in logical pixels.
+        let scaled = visual_summary_from_scene(&scene, 2.0);
+        assert_eq!(
+            scaled.quads[0].bounds,
+            UiRect {
+                x: 0.5,
+                y: 1.0,
+                width: 1.5,
+                height: 2.0,
+            }
+        );
+        assert_eq!(scaled.quads[0].border_width, 1.0);
+        assert_eq!(scaled.quads[0].corner_radius, 2.75);
+        assert_eq!(scaled.shadows[0].blur_radius, 2.0);
+        assert_eq!(
+            scaled.shadows[0].bounds,
+            UiRect {
+                x: 0.5,
+                y: 1.0,
+                width: 1.5,
+                height: 2.0,
+            }
+        );
+        assert_eq!(scaled.underlines[0].thickness, 1.0);
+        assert_eq!(
+            scaled.underlines[0].bounds,
+            UiRect {
+                x: 2.5,
+                y: 3.0,
+                width: 3.5,
+                height: 4.0,
+            }
+        );
+        assert_eq!(
+            scaled.native_views[0].bounds,
+            UiRect {
+                x: 4.5,
+                y: 5.0,
+                width: 5.5,
+                height: 6.0,
+            }
+        );
+
+        // A non-finite or non-positive scale factor leaves values unchanged.
+        let unscaled = visual_summary_from_scene(&scene, 0.0);
+        assert_eq!(unscaled.quads[0].bounds, summary.quads[0].bounds);
+        assert_eq!(
+            unscaled.shadows[0].blur_radius,
+            summary.shadows[0].blur_radius
+        );
+        assert_eq!(
+            unscaled.underlines[0].thickness,
+            summary.underlines[0].thickness
+        );
     }
 }

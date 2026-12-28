@@ -8397,6 +8397,7 @@ impl Window {
         font_size: f32,
         color: Hsla,
         truncated: bool,
+        owner_a11y_id: Option<u64>,
     ) {
         if !self.is_ui_snapshot_enabled() || text.is_empty() {
             return;
@@ -8410,7 +8411,7 @@ impl Window {
                 font_size,
                 color,
                 truncated,
-                owner_a11y_id: self.a11y.current_node_id().map(|id| id.0),
+                owner_a11y_id,
             });
     }
 
@@ -8422,20 +8423,23 @@ impl Window {
         let node_count = semantic_nodes.len();
 
         // Map semantic accesskit ids to node refs so hitboxes and text runs
-        // can be linked back to their owning semantic node.
-        let semantic_by_accesskit_id: std::collections::HashMap<String, UiNodeRef> =
-            semantic_nodes
-                .iter()
-                .map(|node| (node.accesskit_id.clone(), node.node_ref.clone()))
-                .collect();
-
-        // Annotate semantic nodes with tab-stop information.
+        // can be linked back to their owning semantic node. Each id is parsed
+        // once here and keyed by its numeric value.
+        let mut semantic_by_accesskit_id: FxHashMap<u64, UiNodeRef> = FxHashMap::default();
         for node in &mut semantic_nodes {
-            let node_id = a11y::A11y::parse_node_id(&node.accesskit_id);
-            let focus_id = node_id.and_then(|id| self.a11y.focus_id_for_node(id));
+            let Some(node_id) = a11y::A11y::parse_node_id(&node.accesskit_id) else {
+                continue;
+            };
+            let focus_id = self.a11y.focus_id_for_node(node_id);
             node.is_tab_stop = focus_id
                 .map(|focus_id| self.rendered_frame.tab_stops.contains_focus_id(focus_id))
                 .unwrap_or(false);
+            // The window root (AccessKit id 0) is a container, not a content
+            // owner. Content that maps only to the root is treated as missing a
+            // semantic owner instead of being attributed to the window.
+            if node_id.0 != 0 {
+                semantic_by_accesskit_id.insert(node_id.0, node.node_ref.clone());
+            }
         }
 
         let (hitboxes, text_runs, missing_semantic_count) = match options.mode {
@@ -8461,11 +8465,8 @@ impl Window {
                     let node_ref = UiNodeRef::new(next_ref);
                     next_ref += 1;
                     let owner_a11y_id = ui_hitbox_owners.get(&hitbox.id).copied();
-                    let owner_ref = owner_a11y_id
-                        .map(|id| id.to_string())
-                        .and_then(|accesskit_id| {
-                            semantic_by_accesskit_id.get(&accesskit_id).cloned()
-                        });
+                    let owner_ref =
+                        owner_a11y_id.and_then(|id| semantic_by_accesskit_id.get(&id).cloned());
                     let is_tab_stop = owner_a11y_id
                         .map(|id| accesskit::NodeId(id))
                         .and_then(|id| self.a11y.focus_id_for_node(id))
@@ -8481,6 +8482,7 @@ impl Window {
                         (later.behavior == HitboxBehavior::BlockMouse
                             || later.behavior == HitboxBehavior::BlockMouseExceptScroll)
                             && later.bounds.contains(&center)
+                            && later.content_mask.bounds.contains(&center)
                     });
                     hitboxes.push(UiHitboxInfo {
                         node_ref,
@@ -8509,10 +8511,7 @@ impl Window {
                     next_ref += 1;
                     let owner_ref = run
                         .owner_a11y_id
-                        .map(|id| id.to_string())
-                        .and_then(|accesskit_id| {
-                            semantic_by_accesskit_id.get(&accesskit_id).cloned()
-                        });
+                        .and_then(|id| semantic_by_accesskit_id.get(&id).cloned());
                     text_runs.push(UiTextRunInfo {
                         node_ref,
                         text: run.text.clone(),
@@ -8544,6 +8543,7 @@ impl Window {
         let visuals = if matches!(options.mode, UiSnapshotMode::Full) {
             Some(ui_snapshot::visual_summary_from_scene(
                 &self.rendered_frame.scene,
+                self.scale_factor,
             ))
         } else {
             None
