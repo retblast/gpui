@@ -28,7 +28,10 @@ pub(crate) const MAX_VISUAL_QUADS: usize = 500;
 /// Comparable and hashable so it can serve as a key when diffing snapshots
 /// or looking up hitboxes and text runs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
-pub struct UiNodeRef(pub String);
+pub struct UiNodeRef(
+    /// The underlying string, formatted as `e{index}`.
+    pub String,
+);
 
 impl UiNodeRef {
     /// Creates a reference for the node at `index`, formatted as `e{index}`.
@@ -246,50 +249,80 @@ pub struct UiSemanticNode {
 /// Hitbox information for a semantic node.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiHitboxInfo {
+    /// Reference to the semantic node this hitbox belongs to.
     pub node_ref: UiNodeRef,
+    /// Unique identifier for the hitbox.
     pub hitbox_id: u64,
+    /// Painted bounds of the hitbox.
     pub bounds: UiRect,
+    /// Region that can contain content, used for clipping checks.
     pub content_mask: UiRect,
+    /// True when the hitbox is outside the visible region.
     pub is_clipped: bool,
+    /// True when the hitbox is visible to the user.
     pub is_visible: bool,
+    /// Interaction behavior, e.g. `press`.
     pub behavior: String,
+    /// True when the node is reachable by tabbing.
     pub is_tab_stop: bool,
 }
 
 /// One run of painted text.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiTextRunInfo {
+    /// Reference to the semantic node this text belongs to.
     pub node_ref: UiNodeRef,
+    /// The run's text content.
     pub text: String,
+    /// Painted bounds of the text run.
     pub bounds: UiRect,
+    /// Region that can contain content.
     pub content_mask: UiRect,
+    /// True when the run is outside the visible region.
     pub is_clipped: bool,
+    /// Font size in physical pixels.
     pub font_size: f32,
+    /// Text color.
     pub color: UiColor,
+    /// True when the run was cut off before its end.
     pub truncated: bool,
 }
 
 /// One painted quad from the scene.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiQuadInfo {
+    /// Painted bounds of the quad.
     pub bounds: UiRect,
+    /// Solid background color, if any.
     pub background: Option<UiColor>,
+    /// Border color, if any.
     pub border_color: Option<UiColor>,
+    /// Width of the top border edge in physical pixels.
     pub border_width: f32,
+    /// Radius of the top-left corner in physical pixels.
     pub corner_radius: f32,
 }
 
 /// Summary of a painted scene's primitives.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiVisualSummary {
+    /// Total number of quads in the scene.
     pub quad_count: usize,
+    /// Total number of shadows in the scene.
     pub shadow_count: usize,
+    /// Total number of paths in the scene.
     pub path_count: usize,
+    /// Total number of underlines in the scene.
     pub underline_count: usize,
+    /// Total number of monochrome sprites.
     pub monochrome_sprite_count: usize,
+    /// Total number of subpixel sprites.
     pub subpixel_sprite_count: usize,
+    /// Total number of polychrome sprites.
     pub polychrome_sprite_count: usize,
+    /// Total number of surfaces.
     pub surface_count: usize,
+    /// Total number of native views.
     pub native_view_count: usize,
     /// Up to [`MAX_VISUAL_QUADS`] quads from the scene.
     pub quads: Vec<UiQuadInfo>,
@@ -298,11 +331,17 @@ pub struct UiVisualSummary {
 /// A complete UI snapshot at one frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiSnapshot {
+    /// Level of detail captured in the snapshot.
     pub mode: UiSnapshotMode,
+    /// Metadata about the frame the snapshot was taken from.
     pub frame: UiFrameMeta,
+    /// The accessibility tree nodes.
     pub semantic_nodes: Vec<UiSemanticNode>,
+    /// Hitbox information for each node.
     pub hitboxes: Vec<UiHitboxInfo>,
+    /// Painted text runs.
     pub text_runs: Vec<UiTextRunInfo>,
+    /// Painted scene summary, when captured.
     pub visuals: Option<UiVisualSummary>,
 }
 
@@ -482,35 +521,55 @@ impl UiSnapshot {
 /// Lightweight summary of a semantic node, used by diffs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiNodeSummary {
+    /// Node reference string, e.g. `e0`.
     pub key: String,
+    /// Accessibility role.
     pub role: String,
+    /// Node label, if any.
     pub label: Option<String>,
+    /// Current value, if any.
     pub value: Option<String>,
 }
 
 /// Change to one semantic node between two snapshots.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiNodeChange {
+    /// Node reference string, e.g. `e0`.
     pub key: String,
+    /// Accessibility role.
     pub role: String,
+    /// Previous label, if any.
     pub old_label: Option<String>,
+    /// New label, if any.
     pub new_label: Option<String>,
+    /// Previous value, if any.
     pub old_value: Option<String>,
+    /// New value, if any.
     pub new_value: Option<String>,
+    /// Previous bounds, if any.
     pub old_bounds: Option<UiRect>,
+    /// New bounds, if any.
     pub new_bounds: Option<UiRect>,
 }
 
 /// Difference between two UI snapshots.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiSnapshotDiff {
+    /// Frame number of the earlier snapshot.
     pub frame_from: u64,
+    /// Frame number of the later snapshot.
     pub frame_to: u64,
+    /// Previous and new focused node references, if focus changed.
     pub focus_changed: Option<(Option<String>, Option<String>)>,
+    /// Nodes present only in the later snapshot.
     pub added_nodes: Vec<UiNodeSummary>,
+    /// Nodes present only in the earlier snapshot.
     pub removed_nodes: Vec<UiNodeSummary>,
+    /// Nodes present in both snapshots with changes.
     pub changed_nodes: Vec<UiNodeChange>,
+    /// Text runs present only in the later snapshot.
     pub added_text: Vec<String>,
+    /// Text runs present only in the earlier snapshot.
     pub removed_text: Vec<String>,
 }
 
