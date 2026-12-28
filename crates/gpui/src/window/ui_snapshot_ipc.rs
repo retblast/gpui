@@ -133,6 +133,7 @@ fn parse_accesskit_action(raw: &str) -> Option<accesskit::Action> {
 enum ReadLineStatus {
     Eof,
     Line,
+    Pending,
     TooLong,
 }
 
@@ -144,16 +145,24 @@ fn read_line_bounded<R: std::io::BufRead>(
 ) -> std::io::Result<ReadLineStatus> {
     use std::io::{BufRead, Read};
 
-    buf.clear();
-    let mut limited = reader.by_ref().take(max_bytes as u64 + 1);
+    let remaining = max_bytes.saturating_sub(buf.len());
+    let mut limited = reader.by_ref().take(remaining as u64 + 1);
     let read = limited.read_line(buf)?;
     if read == 0 {
-        return Ok(ReadLineStatus::Eof);
+        return if buf.is_empty() {
+            Ok(ReadLineStatus::Eof)
+        } else {
+            Ok(ReadLineStatus::Line)
+        };
     }
     if buf.len() > max_bytes {
         return Ok(ReadLineStatus::TooLong);
     }
-    Ok(ReadLineStatus::Line)
+    if buf.ends_with('\n') {
+        Ok(ReadLineStatus::Line)
+    } else {
+        Ok(ReadLineStatus::Pending)
+    }
 }
 
 #[cfg(unix)]
@@ -204,6 +213,7 @@ pub(crate) fn start_ui_snapshot_socket(
                             }
                             match read_line_bounded(&mut reader, &mut line, MAX_IPC_LINE_BYTES) {
                                 Ok(ReadLineStatus::Eof) => break,
+                                Ok(ReadLineStatus::Pending) => continue,
                                 Ok(ReadLineStatus::TooLong) => {
                                     let resp = UiSnapshotIpcResponse::err(
                                         "request line exceeds maximum length",
@@ -481,10 +491,25 @@ mod tests {
             ReadLineStatus::Line
         );
         assert_eq!(buf, "{\"cmd\":\"ping\"}\n");
+        buf.clear();
         assert_eq!(
             read_line_bounded(&mut reader, &mut buf, 64).unwrap(),
             ReadLineStatus::Eof
         );
+
+        // Partial chunks accumulate until newline.
+        let mut part1 = std::io::Cursor::new(b"{\"cmd\":");
+        assert_eq!(
+            read_line_bounded(&mut part1, &mut buf, 64).unwrap(),
+            ReadLineStatus::Pending
+        );
+        let mut part2 = std::io::Cursor::new(b"\"ping\"}\n");
+        assert_eq!(
+            read_line_bounded(&mut part2, &mut buf, 64).unwrap(),
+            ReadLineStatus::Line
+        );
+        assert_eq!(buf, "{\"cmd\":\"ping\"}\n");
+        buf.clear();
 
         let oversized = vec![b'x'; MAX_IPC_LINE_BYTES + 128];
         let mut big_reader = std::io::Cursor::new(oversized);

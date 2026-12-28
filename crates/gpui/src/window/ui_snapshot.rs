@@ -1560,4 +1560,88 @@ mod tests {
             summary.underlines[0].thickness
         );
     }
+
+    #[test]
+    fn uisnapshot_diff_uses_stable_accesskit_id_and_deduplicates_text() {
+        let mut previous_node = test_node(1, Some("Save"), None);
+        previous_node.accesskit_id = "100".to_string();
+        previous_node.node_ref = UiNodeRef::new(1);
+
+        let previous = UiSnapshot {
+            mode: UiSnapshotMode::Semantic,
+            frame: UiFrameMeta {
+                frame_number: 1,
+                window_title: None,
+                viewport_width: 800.0,
+                viewport_height: 600.0,
+                scale_factor: 1.0,
+                focused_ref: Some(UiNodeRef::new(1)),
+                active_descendant_ref: None,
+                tab_stop_count: 1,
+                node_count: 1,
+                missing_semantic_count: 0,
+            },
+            semantic_nodes: vec![previous_node],
+            hitboxes: Vec::new(),
+            text_runs: Vec::new(),
+            visuals: None,
+        };
+
+        let mut inserted_node = test_node(0, Some("Header"), None);
+        inserted_node.accesskit_id = "50".to_string();
+        inserted_node.node_ref = UiNodeRef::new(1);
+
+        let mut shifted_save = test_node(1, Some("Save"), None);
+        shifted_save.accesskit_id = "100".to_string();
+        shifted_save.node_ref = UiNodeRef::new(2);
+
+        let current = UiSnapshot {
+            mode: UiSnapshotMode::Semantic,
+            frame: UiFrameMeta {
+                frame_number: 2,
+                window_title: None,
+                viewport_width: 800.0,
+                viewport_height: 600.0,
+                scale_factor: 1.0,
+                focused_ref: Some(UiNodeRef::new(2)),
+                active_descendant_ref: None,
+                tab_stop_count: 1,
+                node_count: 2,
+                missing_semantic_count: 0,
+            },
+            semantic_nodes: vec![inserted_node, shifted_save],
+            hitboxes: Vec::new(),
+            text_runs: vec![
+                test_text_run(
+                    1,
+                    "OK",
+                    UiRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                ),
+                test_text_run(
+                    2,
+                    "OK",
+                    UiRect {
+                        x: 20.0,
+                        y: 0.0,
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                ),
+            ],
+            visuals: None,
+        };
+
+        let diff = current.diff(&previous);
+        assert_eq!(diff.added_nodes.len(), 1);
+        assert_eq!(diff.added_nodes[0].key, "50");
+        assert!(diff.removed_nodes.is_empty());
+        assert!(diff.changed_nodes.is_empty());
+        assert_eq!(diff.focus_changed, None);
+        assert_eq!(diff.added_text, vec!["OK".to_string()]);
+    }
 }
