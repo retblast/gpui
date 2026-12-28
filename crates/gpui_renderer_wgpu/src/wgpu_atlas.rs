@@ -200,7 +200,7 @@ impl DmabufImporter for WgpuDmabufImporter {
         // - `desc` describes the image's dimensions, format, and usage.
         // - `drm_modifier`, `stride`, and `offset` come from the producer's
         //   dmabuf feedback and match the buffer layout.
-        Ok(unsafe {
+        unsafe {
             device.create_texture_from_dmabuf(
                 fd.0,
                 &desc,
@@ -208,7 +208,8 @@ impl DmabufImporter for WgpuDmabufImporter {
                 plane.stride as u64,
                 plane.offset,
             )
-        })
+        }
+        .map_err(|e| WgpuDmabufError::ImportFailed(format!("failed to import dma-buf: {e}")))
     }
 }
 
@@ -269,6 +270,7 @@ impl DmabufTextureStore {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn dmabuf_format_to_wgpu(format: gpui::DmabufFormat) -> wgpu::TextureFormat {
     match format {
         gpui::DmabufFormat::Xrgb8888 | gpui::DmabufFormat::Argb8888 => {
@@ -1345,8 +1347,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     struct FakeDmabufImporter;
 
+    #[cfg(target_os = "linux")]
     impl DmabufImporter for FakeDmabufImporter {
         fn as_any(&self) -> &dyn std::any::Any {
             self

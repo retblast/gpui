@@ -31,17 +31,20 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
-use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
+use crate::linux::wayland::{
+    display::WaylandDisplay, meniscus::MeniscusMaterialManagerV1, serial::SerialKind,
+};
 use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, CompositorLayer, CompositorLayerSplit, CompositorRegion,
-    Corners, Decorations, DevicePixels, ExternalDragPayload, FrameRequestSource, GpuSpecs,
-    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    ResizeEdge, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    CompositorRegionBatch, Corners, Decorations, DevicePixels, ExternalDragPayload,
+    FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
+    WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     normalize_compositor_regions,
     popup::PopupOptions,
@@ -134,6 +137,10 @@ pub(super) struct WaylandWindowState {
     /// Last `Scene::revision` committed per layer; `None` before the first
     /// commit of that layer.
     last_committed_revisions: [Option<u64>; 2],
+    /// Last compositor surface and region batch sent per layer, used to
+    /// skip redundant managed-region emissions.
+    last_compositor_target: [Option<ObjectId>; 2],
+    last_compositor_batch: [Option<CompositorRegionBatch>; 2],
     cursor_light: Option<Point<Pixels>>,
     buffer_scale: i32,
     title: String,
@@ -700,6 +707,8 @@ impl WaylandWindowState {
             compositor_regions_by_layer: [Vec::new(), Vec::new()],
             compositor_regions_dirty: false,
             last_committed_revisions: [None, None],
+            last_compositor_target: [None, None],
+            last_compositor_batch: [None, None],
             cursor_light: None,
             buffer_scale: 1,
             title: title.to_string(),
@@ -806,6 +815,8 @@ impl WaylandWindowState {
         });
         self.apply_overlay_input_region();
         self.last_committed_revisions[CompositorLayer::Overlay.index()] = None;
+        self.last_compositor_target[CompositorLayer::Overlay.index()] = None;
+        self.last_compositor_batch[CompositorLayer::Overlay.index()] = None;
     }
 
     fn disable_overlay(&mut self) {
@@ -813,6 +824,8 @@ impl WaylandWindowState {
             return;
         };
         self.last_committed_revisions[CompositorLayer::Overlay.index()] = None;
+        self.last_compositor_target[CompositorLayer::Overlay.index()] = None;
+        self.last_compositor_batch[CompositorLayer::Overlay.index()] = None;
         overlay.renderer.destroy();
         overlay.subsurface.destroy();
         if let Some(viewport) = overlay.viewport.take() {
@@ -848,56 +861,193 @@ impl WaylandWindowState {
         }
     }
 
-    fn sync_compositor_regions(&mut self, layer: CompositorLayer) {
-        let target = match layer {
-            CompositorLayer::Base => self.surface.clone(),
+    fn compositor_surface(&self, layer: CompositorLayer) -> Option<wl_surface::WlSurface> {
+        match layer {
+            CompositorLayer::Base => Some(self.surface.clone()),
             CompositorLayer::Overlay => {
-                let Some(overlay) = &self.overlay else {
-                    return;
-                };
-                overlay.surface.clone()
+                self.overlay.as_ref().map(|overlay| overlay.surface.clone())
             }
+        }
+    }
+
+    fn managed_region_id(region: &CompositorRegion) -> u32 {
+        // The tag identifies a widget for the life of the window. Hash it so
+        // the region id survives geometry changes and frame rebuilds.
+        let mut hash = 0x811c_9dc5u32;
+        for byte in region.tag.as_str().as_bytes() {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash
+    }
+
+    fn managed_region_ids(regions: &[CompositorRegion]) -> Vec<u32> {
+        use std::collections::HashSet;
+        let mut used = HashSet::new();
+        regions
+            .iter()
+            .map(|region| {
+                let mut id = Self::managed_region_id(region);
+                while !used.insert(id) {
+                    // Duplicate tag (or hash collision): advance monotonically
+                    // from the hashed base until the id is distinct in this batch.
+                    id = id.wrapping_add(1);
+                }
+                id
+            })
+            .collect()
+    }
+
+    fn managed_quad(region: &CompositorRegion) -> (f64, f64, f64, f64, f64, f64, f64, f64) {
+        let x = f64::from(region.x);
+        let y = f64::from(region.y);
+        let right = f64::from(region.x + region.width);
+        let bottom = f64::from(region.y + region.height);
+        (x, y, right, y, right, bottom, x, bottom)
+    }
+
+    fn send_managed_regions_v6(
+        &self,
+        target: &wl_surface::WlSurface,
+        regions: &[CompositorRegion],
+        manager: &MeniscusMaterialManagerV1,
+    ) {
+        manager.clear_regions(target);
+        let ids = Self::managed_region_ids(regions);
+        for (region, region_id) in regions.iter().zip(ids) {
+            let (x1, y1, x2, y2, x3, y3, x4, y4) = Self::managed_quad(region);
+            let [clip_x, clip_y, clip_w, clip_h] = region.clip_rect.unwrap_or([0., 0., 0., 0.]);
+            manager.add_managed_region_v6(
+                target,
+                region_id,
+                region.tag.as_str().to_owned(),
+                x1,
+                y1,
+                x2,
+                y2,
+                x3,
+                y3,
+                x4,
+                y4,
+                f64::from(region.radius),
+                f64::from(clip_x),
+                f64::from(clip_y),
+                f64::from(clip_w),
+                f64::from(clip_h),
+                region.z_order,
+                String::new(),
+                String::new(),
+                String::new(),
+            );
+        }
+    }
+
+    fn send_managed_regions_v5(
+        &self,
+        target: &wl_surface::WlSurface,
+        regions: &[CompositorRegion],
+        manager: &MeniscusMaterialManagerV1,
+    ) {
+        manager.clear_regions(target);
+        let ids = Self::managed_region_ids(regions);
+        for (region, region_id) in regions.iter().zip(ids) {
+            let (x1, y1, x2, y2, x3, y3, x4, y4) = Self::managed_quad(region);
+            manager.add_managed_region(
+                target,
+                region_id,
+                region.tag.as_str().to_owned(),
+                x1,
+                y1,
+                x2,
+                y2,
+                x3,
+                y3,
+                x4,
+                y4,
+                f64::from(region.radius),
+                String::new(),
+                String::new(),
+                String::new(),
+            );
+        }
+    }
+
+    fn send_legacy_regions(
+        &self,
+        target: &wl_surface::WlSurface,
+        regions: &[CompositorRegion],
+        manager: &MeniscusMaterialManagerV1,
+    ) {
+        manager.clear_regions(target);
+        for region in regions {
+            manager.add_region(
+                target,
+                region.tag.as_str().to_owned(),
+                f64::from(region.x),
+                f64::from(region.y),
+                f64::from(region.width),
+                f64::from(region.height),
+                f64::from(region.radius),
+            );
+        }
+    }
+
+    fn send_legacy_material(
+        &self,
+        target: &wl_surface::WlSurface,
+        regions: &[CompositorRegion],
+        manager: &MeniscusMaterialManagerV1,
+    ) {
+        let legacy = regions
+            .iter()
+            .max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)));
+        if let Some(region) = legacy {
+            manager.set_material(
+                target,
+                region.tag.as_str().to_owned(),
+                region.x.round() as i32,
+                region.y.round() as i32,
+                region.width.round() as i32,
+                region.height.round() as i32,
+            );
+        } else {
+            manager.set_material(target, String::new(), 0, 0, 0, 0);
+        }
+    }
+
+    fn sync_compositor_regions(&mut self, layer: CompositorLayer) -> bool {
+        let Some(target) = self.compositor_surface(layer) else {
+            return false;
         };
         let Some(manager) = self.globals.material_manager.clone() else {
-            return;
+            return false;
         };
         let regions = normalize_compositor_regions(
             &self.compositor_regions_by_layer[layer.index()],
             self.bounds.size,
         );
-        if manager.version() >= 3 {
-            manager.clear_regions(&target);
-            for region in &regions {
-                manager.add_region(
-                    &target,
-                    region.tag.as_str().to_owned(),
-                    f64::from(region.x),
-                    f64::from(region.y),
-                    f64::from(region.width),
-                    f64::from(region.height),
-                    f64::from(region.radius),
-                );
-            }
-        } else {
-            // Older servers support one rectangle per surface. Forward the
-            // largest region through the legacy request as a best-effort
-            // fallback.
-            let legacy = regions
-                .iter()
-                .max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)));
-            if let Some(region) = legacy {
-                manager.set_material(
-                    &target,
-                    region.tag.as_str().to_owned(),
-                    region.x.round() as i32,
-                    region.y.round() as i32,
-                    region.width.round() as i32,
-                    region.height.round() as i32,
-                );
-            } else {
-                manager.set_material(&target, String::new(), 0, 0, 0, 0);
-            }
+        let batch = CompositorRegionBatch {
+            layer,
+            version: manager.version(),
+            regions: regions.clone(),
+        };
+        let idx = layer.index();
+        let redundant = self.last_compositor_target[idx] == Some(target.id())
+            && batch.is_redundant(self.last_compositor_batch[idx].as_ref());
+        if redundant {
+            return false;
         }
+
+        match batch.version {
+            6..=u32::MAX => self.send_managed_regions_v6(&target, &regions, &manager),
+            5 => self.send_managed_regions_v5(&target, &regions, &manager),
+            3..=4 => self.send_legacy_regions(&target, &regions, &manager),
+            _ => self.send_legacy_material(&target, &regions, &manager),
+        }
+
+        self.last_compositor_target[idx] = Some(target.id());
+        self.last_compositor_batch[idx] = Some(batch);
+        true
     }
 
     fn update_subpixel_layout(&mut self) {
@@ -1402,6 +1552,7 @@ impl WaylandWindowStatePtr {
     ) {
         let mut state = self.state.borrow_mut();
         let regions = normalize_compositor_regions(regions, state.bounds.size);
+
         if state.compositor_regions_by_layer[layer.index()] == regions {
             return;
         }
@@ -1438,6 +1589,7 @@ impl WaylandWindowStatePtr {
         } else {
             state.disable_overlay();
         }
+
         state.compositor_regions_dirty = true;
         drop(state);
         self.request_redraw();

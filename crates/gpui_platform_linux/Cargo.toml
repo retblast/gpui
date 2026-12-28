@@ -40,6 +40,7 @@ wayland = [
     "open",
     "gpui/wayland",
     "uuid/v5",
+    "dep:bitflags",
 ]
 x11 = [
     "gpui/x11",
@@ -72,6 +73,7 @@ parking_lot.workspace = true
 smallvec.workspace = true
 url.workspace = true
 uuid.workspace = true
+bitflags = { workspace = true, optional = true }
 
 # Always used
 oo7 = { workspace = true, features = [
@@ -129,6 +131,11 @@ xim = { git = "https://github.com/zed-industries/xim-rs.git", rev = "16f35a2c881
     "x11rb-xcb",
     "x11rb-client",
 ], package = "zed-xim", version = "0.4.0-zed", optional = true }
+
+[package.metadata.cargo-shear]
+# Only used by the `bitflags!` expansion in wayland-scanner generated
+# bindings for protocols/meniscus-v1.xml, which cargo-shear cannot see.
+ignored = ["bitflags"]
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
 async-io.workspace = true
