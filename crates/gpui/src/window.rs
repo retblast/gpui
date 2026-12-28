@@ -88,6 +88,7 @@ mod replay;
 mod style;
 mod tab_stop;
 mod ui_snapshot;
+mod ui_snapshot_ipc;
 
 pub use a11y::A11ySubtreeBuilder;
 use focus::AnyWindowFocusListener;
@@ -102,6 +103,7 @@ pub use native_view::NativeView;
 use native_view::NativeViewState;
 #[cfg(debug_assertions)]
 pub use style::DebugBelow;
+pub use ui_snapshot_ipc::{UiSnapshotIpcHandle, UiSnapshotIpcRequest, UiSnapshotIpcResponse};
 pub use ui_snapshot::{
     UiColor, UiFrameMeta, UiHitboxInfo, UiImageInfo, UiNativeViewInfo, UiNodeChange, UiNodeRef,
     UiNodeSummary, UiQuadInfo, UiRect, UiSemanticNode, UiShadowInfo, UiSnapshot, UiSnapshotDiff,
@@ -8372,6 +8374,18 @@ impl Window {
     /// Returns whether UI snapshot capture is enabled for this window.
     pub fn is_ui_snapshot_enabled(&self) -> bool {
         self.a11y.is_snapshot_active()
+    }
+
+    /// Starts an opt-in Unix domain socket server for live UI snapshot
+    /// inspection and interaction. All requests are executed on the foreground
+    /// executor. Dropping the returned handle stops the server and removes the
+    /// socket file.
+    pub fn start_ui_snapshot_socket(
+        &mut self,
+        path: impl Into<std::path::PathBuf>,
+        cx: &mut App,
+    ) -> std::io::Result<UiSnapshotIpcHandle> {
+        ui_snapshot_ipc::start_ui_snapshot_socket(path.into(), self.handle, cx)
     }
 
     /// Records a painted text run for UI snapshot capture when enabled.

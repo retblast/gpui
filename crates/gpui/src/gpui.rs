@@ -363,7 +363,7 @@ pub use window::{
     PendingInputTimeoutStatus, Prompt, PromptHandle, PromptResponse, RenderablePromptHandle,
     TooltipId, UiColor, UiFrameMeta, UiHitboxInfo, UiImageInfo, UiNativeViewInfo, UiNodeChange,
     UiNodeRef, UiNodeSummary, UiQuadInfo, UiRect, UiSemanticNode, UiShadowInfo, UiSnapshot,
-    UiSnapshotDiff, UiSnapshotMode, UiSnapshotOptions, UiTextRunInfo, UiUnderlineInfo,
+    UiSnapshotDiff, UiSnapshotIpcHandle, UiSnapshotIpcRequest, UiSnapshotIpcResponse, UiSnapshotMode, UiSnapshotOptions, UiTextRunInfo, UiUnderlineInfo,
     UiVisualSummary, Window, WindowControlArea, WindowHandle, WindowId,
     fallback_prompt_renderer, fill, outline, quad,
 };
