@@ -1,4 +1,6 @@
-use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext, WgpuDmabufImporter};
+#[cfg(target_os = "linux")]
+use crate::WgpuDmabufImporter;
+use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
@@ -16,7 +18,6 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use wgpu::util::DeviceExt as _;
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
