@@ -1035,6 +1035,78 @@ impl VisualTestContext {
         })
     }
 
+    /// Enables or disables UI snapshot capture for this test window.
+    pub fn set_ui_snapshot_enabled(&mut self, enabled: bool) {
+        self.update(|window, cx| {
+            window.set_ui_snapshot_enabled(enabled);
+            window.draw_if_dirty(cx);
+        });
+    }
+
+    /// Captures a structured UI snapshot of this test window.
+    /// Redraws first if dirty so the snapshot reflects current state.
+    pub fn ui_snapshot(&mut self, options: crate::UiSnapshotOptions) -> crate::UiSnapshot {
+        self.update(|window, cx| {
+            window.draw_if_dirty(cx);
+            window.ui_snapshot(options)
+        })
+    }
+
+    /// Captures a pretty-printed JSON UI snapshot of this test window.
+    pub fn ui_snapshot_json(&mut self, options: crate::UiSnapshotOptions) -> String {
+        self.ui_snapshot(options).to_json()
+    }
+
+    /// Simulates a primary mouse click at the center of `node_ref` in `snapshot`.
+    /// Returns `false` if `node_ref` has no recorded bounds in `snapshot`.
+    #[track_caller]
+    pub fn ui_click_ref(
+        &mut self,
+        snapshot: &crate::UiSnapshot,
+        node_ref: &crate::UiNodeRef,
+    ) -> bool {
+        let Some((x, y)) = snapshot.target_center(node_ref) else {
+            return false;
+        };
+        self.simulate_click(crate::point(crate::px(x), crate::px(y)), Modifiers::none());
+        true
+    }
+
+    /// Moves the pointer to the center of `node_ref` in `snapshot`.
+    /// Returns `false` if `node_ref` has no recorded bounds in `snapshot`.
+    #[track_caller]
+    pub fn ui_hover_ref(
+        &mut self,
+        snapshot: &crate::UiSnapshot,
+        node_ref: &crate::UiNodeRef,
+    ) -> bool {
+        let Some((x, y)) = snapshot.target_center(node_ref) else {
+            return false;
+        };
+        self.simulate_mouse_move(
+            crate::point(crate::px(x), crate::px(y)),
+            None,
+            Modifiers::none(),
+        );
+        true
+    }
+
+    /// Simulates a scroll at the center of `node_ref` in `snapshot`.
+    /// Returns `false` if `node_ref` has no recorded bounds in `snapshot`.
+    #[track_caller]
+    pub fn ui_scroll_ref(
+        &mut self,
+        snapshot: &crate::UiSnapshot,
+        node_ref: &crate::UiNodeRef,
+        delta: Point<Pixels>,
+    ) -> bool {
+        let Some((x, y)) = snapshot.target_center(node_ref) else {
+            return false;
+        };
+        self.simulate_scroll(crate::point(crate::px(x), crate::px(y)), delta);
+        true
+    }
+
     /// Simulates the user resizing the window to the new size.
     pub fn simulate_resize(&self, size: Size<Pixels>) {
         self.simulate_window_resize(self.window, size)
