@@ -160,6 +160,9 @@ pub(crate) struct RecordedTextRun {
     pub(crate) font_size: f32,
     pub(crate) color: Hsla,
     pub(crate) truncated: bool,
+    /// The AccessKit node id of the element being prepainted when this run was
+    /// recorded, if any. Used to map text runs back to semantic nodes.
+    pub(crate) owner_a11y_id: Option<u64>,
 }
 
 /// Cap on pooled non-root [`FrameRecord`]s retained for buffer capacity reuse across frames.
@@ -197,6 +200,9 @@ pub(crate) struct FrameRecords {
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds: SparseMap<Vec<(String, Bounds<Pixels>)>>,
     ui_text_runs: SparseMap<Vec<RecordedTextRun>>,
+    /// Hitbox id -> owning AccessKit node id, recorded while UI snapshot
+    /// capture is enabled. Sparse so windows without hitboxes pay nothing.
+    ui_hitbox_owners: SparseMap<Vec<(HitboxId, u64)>>,
 }
 
 impl Default for FrameRecords {
@@ -230,6 +236,7 @@ impl Default for FrameRecords {
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: SparseMap::with_hasher(FxBuildHasher),
             ui_text_runs: SparseMap::with_hasher(FxBuildHasher),
+            ui_hitbox_owners: SparseMap::with_hasher(FxBuildHasher),
         }
     }
 }
@@ -529,6 +536,9 @@ impl FrameRecords {
         if !self.ui_text_runs.is_empty() {
             self.ui_text_runs.remove(id);
         }
+        if !self.ui_hitbox_owners.is_empty() {
+            self.ui_hitbox_owners.remove(id);
+        }
     }
 
     fn clear_record_paint_output(&mut self, id: FrameRecordId, freed: &mut FreedRecords) {
@@ -800,6 +810,13 @@ impl FrameRecords {
 
     pub(crate) fn push_ui_text_run(&mut self, run: RecordedTextRun) {
         Self::sparse_entry(&mut self.ui_text_runs, self.current).push(run);
+    }
+
+    /// Records that `hitbox_id` was inserted while the AccessKit node
+    /// `owner_a11y_id` was on top of the a11y prepaint stack.
+    pub(crate) fn push_ui_hitbox_owner(&mut self, hitbox_id: HitboxId, owner_a11y_id: u64) {
+        Self::sparse_entry(&mut self.ui_hitbox_owners, self.current)
+            .push((hitbox_id, owner_a11y_id));
     }
 
     pub(crate) fn push_layer(&mut self) {
@@ -1308,6 +1325,21 @@ impl FrameRecords {
         if !self.ui_text_runs.is_empty() {
             self.walk_paint_sparse(self.root, &self.ui_text_runs, &mut |entries| {
                 out.extend(entries.iter().cloned());
+            });
+        }
+    }
+
+    /// Collects every recorded hitbox owner into `out`, keyed by hitbox id.
+    pub(crate) fn collect_ui_hitbox_owners(
+        &self,
+        out: &mut gpui_util::collections::FxHashMap<HitboxId, u64>,
+    ) {
+        out.clear();
+        if !self.ui_hitbox_owners.is_empty() {
+            self.walk_paint_sparse(self.root, &self.ui_hitbox_owners, &mut |entries| {
+                for (hitbox_id, owner_id) in entries {
+                    out.insert(*hitbox_id, *owner_id);
+                }
             });
         }
     }

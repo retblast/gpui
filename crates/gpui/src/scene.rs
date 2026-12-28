@@ -1418,6 +1418,11 @@ impl NativeViewId {
         Self(self.0 + 1)
     }
 
+    /// Returns the raw numeric identifier for this native view.
+    pub fn as_u64(self) -> u64 {
+        self.0
+    }
+
     /// Makes an ID for a test that needs one without a window to attach a view to.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(id: u64) -> Self {

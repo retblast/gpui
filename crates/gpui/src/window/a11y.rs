@@ -530,6 +530,7 @@ impl A11y {
                 tooltip: node.tooltip().map(str::to_string),
                 bounds: self.node_bounds.get(id).copied().map(UiRect::from_bounds),
                 is_focused: focused_id == Some(*id),
+                is_tab_stop: false,
                 selected: node.is_selected(),
                 expanded: node.is_expanded(),
                 toggled: node.toggled().map(|v| format!("{v:?}")),
@@ -545,6 +546,17 @@ impl A11y {
         let focused_ref = focused_id.and_then(|id| refs.get(&id).cloned());
         let active_descendant_ref = active_descendant_id.and_then(|id| refs.get(&id).cloned());
         (out, focused_ref, active_descendant_ref, self.debug.frame_number)
+    }
+
+    /// Returns the AccessKit node id at the top of the prepaint stack, i.e. the
+    /// node whose element is currently being prepainted.
+    pub(crate) fn current_node_id(&self) -> Option<NodeId> {
+        self.nodes.ids_stack.last().copied()
+    }
+
+    /// Returns the focus handle registered for `node_id`, if any.
+    pub(crate) fn focus_id_for_node(&self, node_id: NodeId) -> Option<FocusId> {
+        self.focus_ids.get(&node_id).copied()
     }
 
     /// Maps an AccessKit `NodeId` string (as stored in `UiSemanticNode::accesskit_id`)

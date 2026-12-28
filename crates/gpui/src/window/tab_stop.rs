@@ -177,6 +177,11 @@ impl TabStopMap {
             .count()
     }
 
+    /// Returns true when `id` has a registered tab stop entry.
+    pub(super) fn contains_focus_id(&self, id: FocusId) -> bool {
+        self.by_id.contains_key(&id)
+    }
+
     fn focus_handle_for_order(&self, order: &TabStopNode) -> Option<FocusHandle> {
         let handle = self.insertion_history[order.node_insertion_index].focus_handle();
         debug_assert!(

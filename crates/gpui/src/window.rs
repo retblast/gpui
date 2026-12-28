@@ -103,9 +103,9 @@ use native_view::NativeViewState;
 #[cfg(debug_assertions)]
 pub use style::DebugBelow;
 pub use ui_snapshot::{
-    UiColor, UiFrameMeta, UiHitboxInfo, UiNodeChange, UiNodeRef, UiNodeSummary, UiQuadInfo,
-    UiRect, UiSemanticNode, UiSnapshot, UiSnapshotDiff, UiSnapshotMode, UiSnapshotOptions,
-    UiTextRunInfo, UiVisualSummary,
+    UiColor, UiFrameMeta, UiHitboxInfo, UiImageInfo, UiNativeViewInfo, UiNodeChange, UiNodeRef,
+    UiNodeSummary, UiQuadInfo, UiRect, UiSemanticNode, UiShadowInfo, UiSnapshot, UiSnapshotDiff,
+    UiSnapshotMode, UiSnapshotOptions, UiTextRunInfo, UiUnderlineInfo, UiVisualSummary,
 };
 use tab_stop::TabStopMap;
 
@@ -886,6 +886,9 @@ pub(crate) struct Frame {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     pub(crate) ui_text_runs: Vec<frame_records::RecordedTextRun>,
+    /// Hitbox id -> owning AccessKit node id, collected from frame records when
+    /// UI snapshot capture is enabled.
+    pub(crate) ui_hitbox_owners: FxHashMap<HitboxId, u64>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1087,6 +1090,7 @@ impl Frame {
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: FxHashMap::default(),
             ui_text_runs: Vec::new(),
+            ui_hitbox_owners: FxHashMap::default(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -4305,6 +4309,11 @@ impl Window {
                 .records
                 .collect_ui_text_runs(&mut self.rendered_frame.ui_text_runs);
         }
+        if self.is_ui_snapshot_enabled() || !self.rendered_frame.ui_hitbox_owners.is_empty() {
+            self.rendered_frame
+                .records
+                .collect_ui_hitbox_owners(&mut self.rendered_frame.ui_hitbox_owners);
+        }
 
         // Prepaint predicts native-view blocking for hover while painting;
         // after scene finish, the kept scene copy decides event delivery.
@@ -6567,6 +6576,13 @@ impl Window {
             .current()
             .hitboxes
             .push(hitbox.clone());
+        if self.is_ui_snapshot_enabled() {
+            if let Some(owner) = self.a11y.current_node_id() {
+                self.rendered_frame
+                    .records
+                    .push_ui_hitbox_owner(id, owner.0);
+            }
+        }
         hitbox
     }
 
@@ -8380,19 +8396,38 @@ impl Window {
                 font_size,
                 color,
                 truncated,
+                owner_a11y_id: self.a11y.current_node_id().map(|id| id.0),
             });
     }
 
     /// Captures a structured snapshot of the window's last rendered UI frame.
     pub fn ui_snapshot(&self, options: UiSnapshotOptions) -> UiSnapshot {
         let mut next_ref = 1usize;
-        let (semantic_nodes, focused_ref, active_descendant_ref, frame_number) =
+        let (mut semantic_nodes, focused_ref, active_descendant_ref, frame_number) =
             self.a11y.snapshot_semantic_data(&mut next_ref);
         let node_count = semantic_nodes.len();
 
-        let (hitboxes, text_runs) = match options.mode {
-            UiSnapshotMode::Semantic => (Vec::new(), Vec::new()),
+        // Map semantic accesskit ids to node refs so hitboxes and text runs
+        // can be linked back to their owning semantic node.
+        let semantic_by_accesskit_id: std::collections::HashMap<String, UiNodeRef> =
+            semantic_nodes
+                .iter()
+                .map(|node| (node.accesskit_id.clone(), node.node_ref.clone()))
+                .collect();
+
+        // Annotate semantic nodes with tab-stop information.
+        for node in &mut semantic_nodes {
+            let node_id = a11y::A11y::parse_node_id(&node.accesskit_id);
+            let focus_id = node_id.and_then(|id| self.a11y.focus_id_for_node(id));
+            node.is_tab_stop = focus_id
+                .map(|focus_id| self.rendered_frame.tab_stops.contains_focus_id(focus_id))
+                .unwrap_or(false);
+        }
+
+        let (hitboxes, text_runs, missing_semantic_count) = match options.mode {
+            UiSnapshotMode::Semantic => (Vec::new(), Vec::new(), 0),
             UiSnapshotMode::Layout | UiSnapshotMode::Full => {
+                let ui_hitbox_owners = &self.rendered_frame.ui_hitbox_owners;
                 let mut hitboxes = Vec::new();
                 let mut collected_hitboxes = Vec::new();
                 self.rendered_frame.records.hitboxes_rev(|hitbox| {
@@ -8400,7 +8435,8 @@ impl Window {
                     std::ops::ControlFlow::Continue(())
                 });
                 collected_hitboxes.reverse();
-                for hitbox in collected_hitboxes {
+                for ix in 0..collected_hitboxes.len() {
+                    let hitbox = &collected_hitboxes[ix];
                     let bounds = UiRect::from_bounds(hitbox.bounds);
                     let content_mask = UiRect::from_bounds(hitbox.content_mask.bounds);
                     let is_visible = bounds.is_visible_in(&content_mask);
@@ -8410,6 +8446,28 @@ impl Window {
                     let is_clipped = bounds.is_clipped_by(&content_mask);
                     let node_ref = UiNodeRef::new(next_ref);
                     next_ref += 1;
+                    let owner_a11y_id = ui_hitbox_owners.get(&hitbox.id).copied();
+                    let owner_ref = owner_a11y_id
+                        .map(|id| id.to_string())
+                        .and_then(|accesskit_id| {
+                            semantic_by_accesskit_id.get(&accesskit_id).cloned()
+                        });
+                    let is_tab_stop = owner_a11y_id
+                        .map(|id| accesskit::NodeId(id))
+                        .and_then(|id| self.a11y.focus_id_for_node(id))
+                        .map(|focus_id| self.rendered_frame.tab_stops.contains_focus_id(focus_id))
+                        .unwrap_or(false);
+                    // A hitbox is occluded when a later hitbox in paint order
+                    // blocks the mouse at this hitbox's center.
+                    let center = Point {
+                        x: Pixels(hitbox.bounds.origin.x.0 + hitbox.bounds.size.width.0 / 2.0),
+                        y: Pixels(hitbox.bounds.origin.y.0 + hitbox.bounds.size.height.0 / 2.0),
+                    };
+                    let is_occluded = collected_hitboxes[ix + 1..].iter().any(|later| {
+                        (later.behavior == HitboxBehavior::BlockMouse
+                            || later.behavior == HitboxBehavior::BlockMouseExceptScroll)
+                            && later.bounds.contains(&center)
+                    });
                     hitboxes.push(UiHitboxInfo {
                         node_ref,
                         hitbox_id: hitbox.id.as_u64(),
@@ -8418,7 +8476,9 @@ impl Window {
                         is_clipped,
                         is_visible,
                         behavior: format!("{:?}", hitbox.behavior),
-                        is_tab_stop: false,
+                        is_tab_stop,
+                        owner_ref,
+                        is_occluded,
                     });
                 }
 
@@ -8433,6 +8493,12 @@ impl Window {
                     let is_clipped = bounds.is_clipped_by(&content_mask);
                     let node_ref = UiNodeRef::new(next_ref);
                     next_ref += 1;
+                    let owner_ref = run
+                        .owner_a11y_id
+                        .map(|id| id.to_string())
+                        .and_then(|accesskit_id| {
+                            semantic_by_accesskit_id.get(&accesskit_id).cloned()
+                        });
                     text_runs.push(UiTextRunInfo {
                         node_ref,
                         text: run.text.clone(),
@@ -8442,9 +8508,22 @@ impl Window {
                         font_size: run.font_size,
                         color: UiColor::from_hsla(run.color),
                         truncated: run.truncated,
+                        owner_ref,
                     });
                 }
-                (hitboxes, text_runs)
+
+                let missing_semantic_count = hitboxes
+                    .iter()
+                    .filter(|hitbox| hitbox.is_visible && hitbox.owner_ref.is_none())
+                    .count()
+                    + text_runs
+                        .iter()
+                        .filter(|run| {
+                            run.bounds.is_visible_in(&run.content_mask)
+                                && run.owner_ref.is_none()
+                        })
+                        .count();
+                (hitboxes, text_runs, missing_semantic_count)
             }
         };
 
@@ -8471,6 +8550,7 @@ impl Window {
                 active_descendant_ref,
                 tab_stop_count: self.rendered_frame.tab_stops.tab_stop_count(),
                 node_count,
+                missing_semantic_count,
             },
             semantic_nodes,
             hitboxes,

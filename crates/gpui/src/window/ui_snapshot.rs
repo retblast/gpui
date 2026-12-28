@@ -14,7 +14,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::color::BackgroundTag;
-use crate::{Bounds, Hsla, Pixels, Point, Rgba, Scene, Size};
+use crate::{Bounds, Hsla, Pixels, Rgba, Scene};
 
 /// Maximum number of quads recorded in a [`UiVisualSummary`].
 ///
@@ -22,6 +22,15 @@ use crate::{Bounds, Hsla, Pixels, Point, Rgba, Scene, Size};
 /// at this many entries while still reporting the total count, so JSON
 /// output stays bounded.
 pub(crate) const MAX_VISUAL_QUADS: usize = 500;
+
+/// Maximum number of shadows, underlines, images, or native views recorded
+/// in each list of a [`UiVisualSummary`] (images are capped across all sprite
+/// kinds combined).
+///
+/// Scenes can hold thousands of these primitives. Snapshots cap each recorded
+/// list at this many entries while still reporting the total count, so JSON
+/// output stays bounded.
+pub(crate) const MAX_VISUAL_PRIMITIVES: usize = 200;
 
 /// Stable reference to a node in a UI snapshot, formatted as `e{index}`.
 ///
@@ -83,6 +92,17 @@ pub struct UiRect {
 impl UiRect {
     /// Converts GPUI's [`Bounds<Pixels>`](crate::Bounds) into a snapshot rect.
     pub fn from_bounds(bounds: Bounds<Pixels>) -> Self {
+        Self {
+            x: bounds.origin.x.0,
+            y: bounds.origin.y.0,
+            width: bounds.size.width.0,
+            height: bounds.size.height.0,
+        }
+    }
+
+    /// Converts GPUI's [`Bounds<ScaledPixels>`](crate::Bounds) into a snapshot
+    /// rect by taking the raw f32 value of each [`ScaledPixels`](crate::ScaledPixels).
+    pub fn from_scaled_pixels(bounds: Bounds<crate::ScaledPixels>) -> Self {
         Self {
             x: bounds.origin.x.0,
             y: bounds.origin.y.0,
@@ -197,6 +217,9 @@ pub struct UiFrameMeta {
     pub tab_stop_count: usize,
     /// Number of semantic nodes.
     pub node_count: usize,
+    /// Number of visible hitboxes and text runs that could not be mapped to a
+    /// semantic node.
+    pub missing_semantic_count: usize,
 }
 
 /// One node from the semantic (accessibility) tree of a window.
@@ -226,6 +249,8 @@ pub struct UiSemanticNode {
     pub bounds: Option<UiRect>,
     /// Whether this node has keyboard focus.
     pub is_focused: bool,
+    /// Whether this node is reachable by tabbing.
+    pub is_tab_stop: bool,
     /// Selected state, if applicable.
     pub selected: Option<bool>,
     /// Expanded state, if applicable.
@@ -265,6 +290,11 @@ pub struct UiHitboxInfo {
     pub behavior: String,
     /// True when the node is reachable by tabbing.
     pub is_tab_stop: bool,
+    /// Reference to the semantic node that owns this hitbox, if any.
+    pub owner_ref: Option<UiNodeRef>,
+    /// True when a later hitbox in paint order blocks the mouse at this
+    /// hitbox's center.
+    pub is_occluded: bool,
 }
 
 /// One run of painted text.
@@ -286,6 +316,8 @@ pub struct UiTextRunInfo {
     pub color: UiColor,
     /// True when the run was cut off before its end.
     pub truncated: bool,
+    /// Reference to the semantic node that owns this text run, if any.
+    pub owner_ref: Option<UiNodeRef>,
 }
 
 /// One painted quad from the scene.
@@ -301,6 +333,55 @@ pub struct UiQuadInfo {
     pub border_width: f32,
     /// Radius of the top-left corner in physical pixels.
     pub corner_radius: f32,
+    /// Background kind: `solid`, `linear_gradient`, `pattern_slash`, or
+    /// `checkerboard`.
+    pub background_kind: String,
+}
+
+/// A painted shadow from the scene.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiShadowInfo {
+    /// Painted bounds of the shadow.
+    pub bounds: UiRect,
+    /// Shadow color.
+    pub color: UiColor,
+    /// Blur radius in physical pixels.
+    pub blur_radius: f32,
+    /// Corner radius of the top-left corner in physical pixels.
+    pub corner_radius: f32,
+    /// True when the shadow is inset inside the element rather than outset.
+    pub inset: bool,
+}
+
+/// A painted underline from the scene.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiUnderlineInfo {
+    /// Painted bounds of the underline.
+    pub bounds: UiRect,
+    /// Underline color.
+    pub color: UiColor,
+    /// Thickness in physical pixels.
+    pub thickness: f32,
+    /// True when the underline is wavy.
+    pub wavy: bool,
+}
+
+/// A painted image sprite from the scene.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiImageInfo {
+    /// Painted bounds of the image.
+    pub bounds: UiRect,
+    /// Sprite kind: `monochrome`, `subpixel`, or `polychrome`.
+    pub kind: String,
+}
+
+/// A painted native view from the scene.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiNativeViewInfo {
+    /// The view's identifier.
+    pub id: String,
+    /// Painted bounds of the view.
+    pub bounds: UiRect,
 }
 
 /// Summary of a painted scene's primitives.
@@ -324,6 +405,14 @@ pub struct UiVisualSummary {
     pub surface_count: usize,
     /// Total number of native views.
     pub native_view_count: usize,
+    /// Up to [`MAX_VISUAL_PRIMITIVES`] shadows from the scene.
+    pub shadows: Vec<UiShadowInfo>,
+    /// Up to [`MAX_VISUAL_PRIMITIVES`] underlines from the scene.
+    pub underlines: Vec<UiUnderlineInfo>,
+    /// Up to [`MAX_VISUAL_PRIMITIVES`] images from the scene.
+    pub images: Vec<UiImageInfo>,
+    /// Up to [`MAX_VISUAL_PRIMITIVES`] native views from the scene.
+    pub native_views: Vec<UiNativeViewInfo>,
     /// Up to [`MAX_VISUAL_QUADS`] quads from the scene.
     pub quads: Vec<UiQuadInfo>,
 }
@@ -591,7 +680,9 @@ impl UiSnapshotDiff {
 }
 
 /// Builds a [`UiVisualSummary`] by inspecting `scene`'s primitive counts and
-/// converting up to [`MAX_VISUAL_QUADS`] quads into snapshot data.
+/// converting up to [`MAX_VISUAL_QUADS`] quads (and up to
+/// [`MAX_VISUAL_PRIMITIVES`] shadows, underlines, images, and native views)
+/// into snapshot data.
 ///
 /// Only [`BackgroundTag::Solid`] quads produce a `background` color;
 /// gradient and pattern backgrounds are reported as `None`. Border width and
@@ -600,29 +691,86 @@ impl UiSnapshotDiff {
 pub(crate) fn visual_summary_from_scene(scene: &Scene) -> UiVisualSummary {
     let mut quads = Vec::with_capacity(scene.quads.len().min(MAX_VISUAL_QUADS));
     for quad in scene.quads.iter().take(MAX_VISUAL_QUADS) {
-        // `Pixels` and `ScaledPixels` are both transparent f32 wrappers, so
-        // this is a unit-agnostic pass-through for snapshot purposes.
-        let bounds = Bounds {
-            origin: Point {
-                x: Pixels(quad.bounds.origin.x.0),
-                y: Pixels(quad.bounds.origin.y.0),
-            },
-            size: Size {
-                width: Pixels(quad.bounds.size.width.0),
-                height: Pixels(quad.bounds.size.height.0),
-            },
-        };
-        let _ = (quad.content_mask,);
+        let background_kind = match quad.background.tag {
+            BackgroundTag::Solid => "solid",
+            BackgroundTag::LinearGradient => "linear_gradient",
+            BackgroundTag::PatternSlash => "pattern_slash",
+            BackgroundTag::Checkerboard => "checkerboard",
+        }
+        .to_string();
         let background = match quad.background.tag {
             BackgroundTag::Solid => Some(UiColor::from_hsla(quad.background.solid)),
             _ => None,
         };
         quads.push(UiQuadInfo {
-            bounds: UiRect::from_bounds(bounds),
+            bounds: UiRect::from_scaled_pixels(quad.bounds),
             background,
             border_color: Some(UiColor::from_hsla(quad.border_color)),
             border_width: quad.border_widths.top.0,
             corner_radius: quad.corner_radii.top_left.0,
+            background_kind,
+        });
+    }
+
+    let mut shadows = Vec::with_capacity(scene.shadows.len().min(MAX_VISUAL_PRIMITIVES));
+    for shadow in scene.shadows.iter().take(MAX_VISUAL_PRIMITIVES) {
+        shadows.push(UiShadowInfo {
+            bounds: UiRect::from_scaled_pixels(shadow.bounds),
+            color: UiColor::from_hsla(shadow.color),
+            blur_radius: shadow.blur_radius.0,
+            corner_radius: shadow.corner_radii.top_left.0,
+            inset: shadow.inset.as_bool(),
+        });
+    }
+
+    let mut underlines = Vec::with_capacity(scene.underlines.len().min(MAX_VISUAL_PRIMITIVES));
+    for underline in scene.underlines.iter().take(MAX_VISUAL_PRIMITIVES) {
+        underlines.push(UiUnderlineInfo {
+            bounds: UiRect::from_scaled_pixels(underline.bounds),
+            color: UiColor::from_hsla(underline.color),
+            thickness: underline.thickness.0,
+            wavy: underline.wavy.as_bool(),
+        });
+    }
+
+    let mut images = Vec::new();
+    let mut image_remaining = MAX_VISUAL_PRIMITIVES;
+    for sprite in scene.monochrome_sprites.iter() {
+        if image_remaining == 0 {
+            break;
+        }
+        images.push(UiImageInfo {
+            bounds: UiRect::from_scaled_pixels(sprite.bounds),
+            kind: "monochrome".to_string(),
+        });
+        image_remaining -= 1;
+    }
+    for sprite in scene.subpixel_sprites.iter() {
+        if image_remaining == 0 {
+            break;
+        }
+        images.push(UiImageInfo {
+            bounds: UiRect::from_scaled_pixels(sprite.bounds),
+            kind: "subpixel".to_string(),
+        });
+        image_remaining -= 1;
+    }
+    for sprite in scene.polychrome_sprites.iter() {
+        if image_remaining == 0 {
+            break;
+        }
+        images.push(UiImageInfo {
+            bounds: UiRect::from_scaled_pixels(sprite.bounds),
+            kind: "polychrome".to_string(),
+        });
+        image_remaining -= 1;
+    }
+
+    let mut native_views = Vec::with_capacity(scene.native_views.len().min(MAX_VISUAL_PRIMITIVES));
+    for native_view in scene.native_views.iter().take(MAX_VISUAL_PRIMITIVES) {
+        native_views.push(UiNativeViewInfo {
+            id: native_view.id.as_u64().to_string(),
+            bounds: UiRect::from_scaled_pixels(native_view.bounds),
         });
     }
 
@@ -636,6 +784,10 @@ pub(crate) fn visual_summary_from_scene(scene: &Scene) -> UiVisualSummary {
         polychrome_sprite_count: scene.polychrome_sprites.len(),
         surface_count: scene.surfaces.len(),
         native_view_count: scene.native_views.len(),
+        shadows,
+        underlines,
+        images,
+        native_views,
         quads,
     }
 }
@@ -643,7 +795,7 @@ pub(crate) fn visual_summary_from_scene(scene: &Scene) -> UiVisualSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ScaledPixels;
+    use crate::{Point, ScaledPixels, Size};
 
     #[test]
     fn uirect_clipping_and_visibility() {
@@ -763,6 +915,7 @@ mod tests {
             tooltip: None,
             bounds,
             is_focused: false,
+            is_tab_stop: false,
             selected: None,
             expanded: None,
             toggled: None,
@@ -790,6 +943,8 @@ mod tests {
             is_visible: true,
             behavior: "press".to_string(),
             is_tab_stop: false,
+            owner_ref: None,
+            is_occluded: false,
         }
     }
 
@@ -814,6 +969,7 @@ mod tests {
                 rgba: "#000000ff".to_string(),
             },
             truncated: false,
+            owner_ref: None,
         }
     }
 
@@ -831,6 +987,7 @@ mod tests {
                 active_descendant_ref: None,
                 tab_stop_count: 0,
                 node_count: 0,
+                missing_semantic_count: 0,
             },
             semantic_nodes: vec![
                 test_node(0, Some("Ok"), Some(UiRect {
@@ -894,6 +1051,7 @@ mod tests {
                 active_descendant_ref: None,
                 tab_stop_count: 2,
                 node_count: 1,
+                missing_semantic_count: 0,
             },
             semantic_nodes: vec![test_node(1, Some("title"), None)],
             hitboxes: Vec::new(),
@@ -926,6 +1084,7 @@ mod tests {
                 active_descendant_ref: None,
                 tab_stop_count: 1,
                 node_count: 2,
+                missing_semantic_count: 0,
             },
             semantic_nodes: vec![
                 test_node(0, Some("Ok"), Some(UiRect {
@@ -967,6 +1126,7 @@ mod tests {
                 active_descendant_ref: None,
                 tab_stop_count: 2,
                 node_count: 2,
+                missing_semantic_count: 0,
             },
             semantic_nodes: vec![
                 UiSemanticNode {
@@ -987,6 +1147,7 @@ mod tests {
                         height: 20.0,
                     }),
                     is_focused: false,
+                    is_tab_stop: false,
                     selected: None,
                     expanded: None,
                     toggled: None,
@@ -1067,7 +1228,10 @@ mod tests {
 
     #[test]
     fn uisnapshot_visual_summary_respects_quad_cap() {
-        use crate::{BorderStyle, ContentMask, Corners, Edges, Quad};
+        use crate::{
+            BorderStyle, ContentMask, Corners, Edges, HitboxId, NativeViewId, PaintNativeView,
+            Quad, Shadow, Underline,
+        };
 
         let mut scene = Scene::default();
         scene.quads.push(Quad {
@@ -1120,6 +1284,83 @@ mod tests {
                 left: ScaledPixels(0.0),
             },
         });
+        scene.shadows.push(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(4.0),
+            bounds: Bounds {
+                origin: Point {
+                    x: ScaledPixels(1.0),
+                    y: ScaledPixels(2.0),
+                },
+                size: Size {
+                    width: ScaledPixels(3.0),
+                    height: ScaledPixels(4.0),
+                },
+            },
+            corner_radii: Corners {
+                top_left: ScaledPixels(1.0),
+                top_right: ScaledPixels(0.0),
+                bottom_right: ScaledPixels(0.0),
+                bottom_left: ScaledPixels(0.0),
+            },
+            content_mask: ContentMask {
+                bounds: Bounds::default(),
+            },
+            color: Hsla {
+                h: 0.0,
+                s: 1.0,
+                l: 0.5,
+                a: 1.0,
+            },
+            shape_bounds: Bounds::default(),
+            shape_corner_radii: Corners::all(ScaledPixels(0.0)),
+            inset: false.into(),
+            pad: 0,
+        });
+        scene.underlines.push(Underline {
+            order: 0,
+            wave_thickness: ScaledPixels(1.0),
+            bounds: Bounds {
+                origin: Point {
+                    x: ScaledPixels(5.0),
+                    y: ScaledPixels(6.0),
+                },
+                size: Size {
+                    width: ScaledPixels(7.0),
+                    height: ScaledPixels(8.0),
+                },
+            },
+            content_mask: ContentMask {
+                bounds: Bounds::default(),
+            },
+            color: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 0.0,
+                a: 1.0,
+            },
+            thickness: ScaledPixels(2.0),
+            wavy: false.into(),
+        });
+        scene.native_views.push(PaintNativeView {
+            order: 0,
+            id: NativeViewId::for_test(42),
+            hitbox_id: HitboxId::placeholder(),
+            bounds: Bounds {
+                origin: Point {
+                    x: ScaledPixels(9.0),
+                    y: ScaledPixels(10.0),
+                },
+                size: Size {
+                    width: ScaledPixels(11.0),
+                    height: ScaledPixels(12.0),
+                },
+            },
+            content_mask: ContentMask {
+                bounds: Bounds::default(),
+            },
+            background: Hsla::default(),
+        });
 
         let summary = visual_summary_from_scene(&scene);
         assert_eq!(summary.quad_count, 1);
@@ -1134,10 +1375,60 @@ mod tests {
                 height: 4.0,
             }
         );
+        assert_eq!(quad.background_kind, "solid");
         assert_eq!(quad.background.as_ref().unwrap().rgba, "#ff0000ff");
         assert_eq!(quad.border_color.as_ref().unwrap().rgba, "#000000ff");
         assert_eq!(quad.border_width, 2.0);
         assert_eq!(quad.corner_radius, 5.5);
+
+        assert_eq!(summary.shadow_count, 1);
+        assert_eq!(summary.shadows.len(), 1);
+        let shadow = &summary.shadows[0];
+        assert_eq!(
+            shadow.bounds,
+            UiRect {
+                x: 1.0,
+                y: 2.0,
+                width: 3.0,
+                height: 4.0,
+            }
+        );
+        assert_eq!(shadow.color.rgba, "#ff0000ff");
+        assert_eq!(shadow.blur_radius, 4.0);
+        assert_eq!(shadow.corner_radius, 1.0);
+        assert!(!shadow.inset);
+
+        assert_eq!(summary.underline_count, 1);
+        assert_eq!(summary.underlines.len(), 1);
+        let underline = &summary.underlines[0];
+        assert_eq!(
+            underline.bounds,
+            UiRect {
+                x: 5.0,
+                y: 6.0,
+                width: 7.0,
+                height: 8.0,
+            }
+        );
+        assert_eq!(underline.color.rgba, "#000000ff");
+        assert_eq!(underline.thickness, 2.0);
+        assert!(!underline.wavy);
+
+        assert_eq!(summary.native_view_count, 1);
+        assert_eq!(summary.native_views.len(), 1);
+        let native_view = &summary.native_views[0];
+        assert_eq!(native_view.id, "42");
+        assert_eq!(
+            native_view.bounds,
+            UiRect {
+                x: 9.0,
+                y: 10.0,
+                width: 11.0,
+                height: 12.0,
+            }
+        );
+
+        assert!(summary.images.is_empty());
 
         // A non-solid background yields None.
         let mut pattern_scene = Scene::default();
@@ -1164,6 +1455,7 @@ mod tests {
         });
         let pattern_summary = visual_summary_from_scene(&pattern_scene);
         assert_eq!(pattern_summary.quad_count, 1);
+        assert_eq!(pattern_summary.quads[0].background_kind, "pattern_slash");
         assert!(pattern_summary.quads[0].background.is_none());
     }
 }
