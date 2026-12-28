@@ -157,9 +157,10 @@ impl DmabufImporter for WgpuDmabufImporter {
             return Err(WgpuDmabufError::MultiPlaneUnsupported);
         }
         let plane = &image.planes[0];
-        let fd = plane.fd.try_clone().map_err(|e| {
-            WgpuDmabufError::ImportFailed(format!("failed to dup dma-buf fd: {e}"))
-        })?;
+        let fd = plane
+            .fd
+            .try_clone()
+            .map_err(|e| WgpuDmabufError::ImportFailed(format!("failed to dup dma-buf fd: {e}")))?;
 
         let format = match image.format {
             gpui::DmabufFormat::Xrgb8888 | gpui::DmabufFormat::Argb8888 => {
@@ -192,7 +193,13 @@ impl DmabufImporter for WgpuDmabufImporter {
         // - `drm_modifier`, `stride`, and `offset` come from the producer's
         //   dmabuf feedback and match the buffer layout.
         Ok(unsafe {
-            device.create_texture_from_dmabuf(fd.0, &desc, image.modifier, plane.stride as u64, plane.offset)
+            device.create_texture_from_dmabuf(
+                fd.0,
+                &desc,
+                image.modifier,
+                plane.stride as u64,
+                plane.offset,
+            )
         })
     }
 }
@@ -251,6 +258,7 @@ impl DmabufTextureStore {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn dmabuf_format_to_wgpu(format: gpui::DmabufFormat) -> wgpu::TextureFormat {
     match format {
         gpui::DmabufFormat::Xrgb8888 | gpui::DmabufFormat::Argb8888 => {
@@ -1270,8 +1278,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     struct FakeDmabufImporter;
 
+    #[cfg(target_os = "linux")]
     impl DmabufImporter for FakeDmabufImporter {
         fn import(
             &self,
