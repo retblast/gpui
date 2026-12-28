@@ -495,12 +495,16 @@ impl UiSnapshot {
             }
         }
         if let Some(hitbox) = self.find_hitbox(node_ref) {
-            return Some(hitbox.bounds.center());
+            return hitbox
+                .bounds
+                .intersect(&hitbox.content_mask)
+                .map(|rect| rect.center());
         }
         self.text_runs
             .iter()
             .find(|run| &run.node_ref == node_ref)
-            .map(|run| run.bounds.center())
+            .and_then(|run| run.bounds.intersect(&run.content_mask))
+            .map(|rect| rect.center())
     }
 
     /// Computes what changed between `previous` and `self`. Nodes are
@@ -547,6 +551,9 @@ impl UiSnapshot {
                     if node.label != previous_node.label
                         || node.value != previous_node.value
                         || node.bounds != previous_node.bounds
+                        || node.selected != previous_node.selected
+                        || node.expanded != previous_node.expanded
+                        || node.toggled != previous_node.toggled
                     {
                         changed_nodes.push(UiNodeChange {
                             key: report_key,
@@ -1082,6 +1089,61 @@ mod tests {
     }
 
     #[test]
+    fn uisnapshot_target_center_uses_visible_intersection() {
+        let mut partial = test_hitbox(
+            1,
+            UiRect {
+                x: 0.0,
+                y: 0.0,
+                width: 50.0,
+                height: 20.0,
+            },
+        );
+        partial.content_mask = UiRect {
+            x: 0.0,
+            y: 0.0,
+            width: 20.0,
+            height: 20.0,
+        };
+        let mut clipped = test_hitbox(
+            2,
+            UiRect {
+                x: 100.0,
+                y: 100.0,
+                width: 10.0,
+                height: 10.0,
+            },
+        );
+        clipped.content_mask = UiRect {
+            x: 0.0,
+            y: 0.0,
+            width: 20.0,
+            height: 20.0,
+        };
+        let snapshot = UiSnapshot {
+            mode: UiSnapshotMode::Semantic,
+            frame: UiFrameMeta {
+                frame_number: 1,
+                window_title: None,
+                viewport_width: 800.0,
+                viewport_height: 600.0,
+                scale_factor: 1.0,
+                focused_ref: None,
+                active_descendant_ref: None,
+                tab_stop_count: 0,
+                node_count: 0,
+                missing_semantic_count: 0,
+            },
+            semantic_nodes: Vec::new(),
+            hitboxes: vec![partial, clipped],
+            text_runs: Vec::new(),
+            visuals: None,
+        };
+        assert_eq!(snapshot.target_center(&UiNodeRef::new(1)), Some((10.0, 10.0)));
+        assert_eq!(snapshot.target_center(&UiNodeRef::new(2)), None);
+    }
+
+    #[test]
     fn uisnapshot_json_round_trip() {
         let snapshot = UiSnapshot {
             mode: UiSnapshotMode::Full,
@@ -1271,6 +1333,14 @@ mod tests {
         assert_eq!(diff.removed_text, vec!["gamma".to_string()]);
 
         assert!(current.diff(&current).is_empty());
+
+        let mut state_changed = previous.clone();
+        state_changed.semantic_nodes[0].selected = Some(true);
+        state_changed.semantic_nodes[0].expanded = Some(true);
+        state_changed.semantic_nodes[0].toggled = Some("on".to_string());
+        let state_diff = state_changed.diff(&previous);
+        assert_eq!(state_diff.changed_nodes.len(), 1);
+        assert_eq!(state_diff.changed_nodes[0].key, "accesskit-0");
     }
 
     #[test]

@@ -166,6 +166,26 @@ fn read_line_bounded<R: std::io::BufRead>(
 }
 
 #[cfg(unix)]
+fn prepare_socket_path(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_socket() {
+                std::fs::remove_file(path)?;
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "path exists and is not a unix socket",
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 pub(crate) fn start_ui_snapshot_socket(
     path: PathBuf,
     handle: AnyWindowHandle,
@@ -175,9 +195,7 @@ pub(crate) fn start_ui_snapshot_socket(
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
+    prepare_socket_path(&path)?;
     let listener = UnixListener::bind(&path)?;
     listener.set_nonblocking(true)?;
     let mut perms = std::fs::metadata(&path)?.permissions();
@@ -460,6 +478,22 @@ mod tests {
             serde_json::from_str::<UiSnapshotIpcResponse>(&err_json).unwrap(),
             err
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_socket_path_refuses_regular_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-ui-snapshot-ipc-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("socket");
+        std::fs::write(&path, b"keep").unwrap();
+        let err = prepare_socket_path(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
