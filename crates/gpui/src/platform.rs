@@ -1344,6 +1344,21 @@ pub enum DrawOutcome {
     Deferred,
 }
 
+/// The coordinate space of a compositor cursor light position.
+///
+/// `Global` is the meniscus v2 `cursor_light` event: compositor logical
+/// coordinates, delivered to the pointer-focused client. `SurfaceLocal` is the
+/// meniscus v5 `surface_local_cursor_light` event: surface-local logical
+/// pixels, delivered to the client owning the surface under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CursorLightSpace {
+    /// Global compositor logical coordinates (meniscus v2 `cursor_light`).
+    #[default]
+    Global,
+    /// Surface-local logical pixels (meniscus v5 `surface_local_cursor_light`).
+    SurfaceLocal,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     // region: Shared
@@ -1440,10 +1455,20 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         None
     }
 
+    /// Returns the coordinate space of the current cursor light position,
+    /// when the platform supplies one.
+    fn cursor_light_space(&self) -> Option<CursorLightSpace> {
+        None
+    }
+
     /// Registers the callback invoked when the compositor cursor light moves
     /// or is cleared. The callback runs on the main thread outside of any
     /// window update.
-    fn on_cursor_light_change(&self, _callback: Box<dyn FnMut(Option<Point<Pixels>>)>) {}
+    fn on_cursor_light_change(
+        &self,
+        _callback: Box<dyn FnMut(Option<Point<Pixels>>, CursorLightSpace)>,
+    ) {
+    }
 
     fn get_title(&self) -> String {
         String::new()

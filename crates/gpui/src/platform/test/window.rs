@@ -1,8 +1,8 @@
 #[cfg(any(target_os = "windows", test, feature = "test-support"))]
 use crate::WindowControlArea;
 use crate::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId,
-    DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform,
+    AnyWindowHandle, Bounds, CursorLightSpace, Decorations, DevicePixels, DispatchEventResult,
+    DisplayId, DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform,
     PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
     TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowInsets,
@@ -75,7 +75,8 @@ pub(crate) struct TestWindowState {
     compositor_regions_overlay: Vec<crate::CompositorRegion>,
     compositor_layer_split: crate::CompositorLayerSplit,
     cursor_light: Option<Point<Pixels>>,
-    cursor_light_callback: Option<Box<dyn FnMut(Option<Point<Pixels>>)>>,
+    cursor_light_space: Option<CursorLightSpace>,
+    cursor_light_callback: Option<Box<dyn FnMut(Option<Point<Pixels>>, CursorLightSpace)>>,
 }
 
 #[derive(Clone)]
@@ -189,6 +190,7 @@ impl TestWindow {
             compositor_regions_overlay: Vec::new(),
             compositor_layer_split: crate::CompositorLayerSplit::default(),
             cursor_light: None,
+            cursor_light_space: None,
             cursor_light_callback: None,
         })))
     }
@@ -474,14 +476,15 @@ impl TestWindow {
     }
 
     /// Updates the compositor cursor light and notifies the registered callback.
-    pub fn simulate_cursor_light(&self, position: Option<Point<Pixels>>) {
+    pub fn simulate_cursor_light(&self, position: Option<Point<Pixels>>, space: CursorLightSpace) {
         let callback = {
             let mut state = self.0.lock();
             state.cursor_light = position;
+            state.cursor_light_space = position.map(|_| space);
             state.cursor_light_callback.take()
         };
         if let Some(mut callback) = callback {
-            callback(position);
+            callback(position, space);
             self.0.lock().cursor_light_callback = Some(callback);
         }
     }
@@ -733,7 +736,14 @@ impl PlatformWindow for TestWindow {
         self.0.lock().cursor_light
     }
 
-    fn on_cursor_light_change(&self, callback: Box<dyn FnMut(Option<Point<Pixels>>)>) {
+    fn cursor_light_space(&self) -> Option<CursorLightSpace> {
+        self.0.lock().cursor_light_space
+    }
+
+    fn on_cursor_light_change(
+        &self,
+        callback: Box<dyn FnMut(Option<Point<Pixels>>, CursorLightSpace)>,
+    ) {
         self.0.lock().cursor_light_callback = Some(callback);
     }
 

@@ -1363,6 +1363,7 @@ pub struct Window {
     compositor_regions: Vec<crate::CompositorRegion>,
     compositor_layer_split: crate::CompositorLayerSplit,
     cursor_light: Option<Point<Pixels>>,
+    cursor_light_space: Option<gpui::CursorLightSpace>,
     pub(crate) cursor_light_observers: SingleSubscriberSet<AnyObserver>,
     active: Rc<Cell<bool>>,
     visibility: WindowVisibility,
@@ -1373,6 +1374,12 @@ pub struct Window {
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
+    /// Whether an active animation frame has been requested via
+    /// [`Window::request_active_animation_frame`]. While set, an inactive
+    /// window bypasses `inactive_frame_interval` so unfocused layer surfaces
+    /// can keep animating at the full display refresh rate. Cleared on the
+    /// next idle frame.
+    active_animation_demand: Rc<Cell<bool>>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -1829,6 +1836,7 @@ impl Window {
         let scale_factor = platform_window.scale_factor();
         let appearance = platform_window.appearance();
         let cursor_light = platform_window.cursor_light_position();
+        let cursor_light_space = platform_window.cursor_light_space();
         let text_system = Rc::new(WindowTextSystem::new(cx.text_system().clone()));
         #[cfg(feature = "profiler")]
         let clock = cx.background_executor().clock();
@@ -1840,6 +1848,7 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
+        let active_animation_demand = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
 
@@ -2005,6 +2014,7 @@ impl Window {
             let active = active.clone();
             let needs_present = needs_present.clone();
             let scene_animation_interval = scene_animation_interval.clone();
+            let active_animation_demand = active_animation_demand.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
@@ -2080,8 +2090,10 @@ impl Window {
                 // it reaches the screen as soon as the platform can present it.
                 let should_throttle =
                     !request_frame_options.require_presentation && !needs_present.get();
-                let inactive_without_high_rate_input =
-                    should_throttle && !active.get() && !high_rate_input;
+                let inactive_without_high_rate_input = should_throttle
+                    && !active.get()
+                    && !high_rate_input
+                    && !active_animation_demand.get();
                 let (thermal_state, power_mode) =
                     power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
                 let min_frame_interval = minimum_frame_interval(
@@ -2220,6 +2232,14 @@ impl Window {
                         {
                             window.platform_window.schedule_frame();
                         }
+                        // Clear the active animation demand on the next idle
+                        // frame: once there is no remaining animation demand,
+                        // stop bypassing the inactive frame interval.
+                        if !window.scene_animation_interval.get().is_some()
+                            && window.next_frame_callbacks.borrow().is_empty()
+                        {
+                            window.active_animation_demand.set(false);
+                        }
                     })
                     .with_context(|| {
                         format!(
@@ -2339,10 +2359,10 @@ impl Window {
         }));
         platform_window.on_cursor_light_change(Box::new({
             let mut cx = cx.to_async();
-            move |light| {
+            move |light, space| {
                 handle
                     .update(&mut cx, |_, window, cx| {
-                        window.cursor_light_changed(light, cx)
+                        window.cursor_light_changed(light, space, cx)
                     })
                     .with_context(|| {
                         format!(
@@ -2564,6 +2584,7 @@ impl Window {
             compositor_regions: Vec::new(),
             compositor_layer_split: crate::CompositorLayerSplit::default(),
             cursor_light,
+            cursor_light_space,
             cursor_light_observers: SingleSubscriberSet::new(),
             active,
             visibility,
@@ -2571,6 +2592,7 @@ impl Window {
             hovered,
             needs_present,
             scene_animation_interval,
+            active_animation_demand,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
@@ -3082,6 +3104,26 @@ impl Window {
         self.on_next_frame(move |_, cx| cx.notify(entity));
     }
 
+    /// Requests an active animation frame on this window.
+    ///
+    /// Like [`Self::request_animation_frame`], this causes the window to redraw
+    /// on the next frame even when nothing else has changed. In addition, while
+    /// an active animation frame is pending, an inactive window bypasses
+    /// [`WindowOptions::inactive_frame_interval`] so an unfocused layer surface
+    /// can keep animating at the full display refresh rate. Idle unfocused
+    /// windows without an active animation demand stay capped at
+    /// `inactive_frame_interval`.
+    ///
+    /// The active animation demand is cleared on the next idle frame. Call this
+    /// again each frame to keep the bypass active while animating.
+    pub fn request_active_animation_frame(&self) {
+        self.active_animation_demand.set(true);
+        // Unlike `request_animation_frame`, this does not resolve the current
+        // view, so it can be called from any context (event handlers, timers,
+        // or a view's render) to keep an unfocused layer surface animating.
+        self.on_next_frame(move |window, _cx| window.refresh());
+    }
+
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
         let elapsed = cx.background_executor().now() - cx.synced_animation_epoch;
         self.rendered_frame.scene.advance_animations(elapsed);
@@ -3356,11 +3398,18 @@ impl Window {
             .retain(|callback| callback(self, cx));
     }
 
-    fn cursor_light_changed(&mut self, light: Option<Point<Pixels>>, cx: &mut App) {
-        if self.cursor_light == light {
+    fn cursor_light_changed(
+        &mut self,
+        light: Option<Point<Pixels>>,
+        space: gpui::CursorLightSpace,
+        cx: &mut App,
+    ) {
+        let new_space = light.map(|_| space);
+        if self.cursor_light == light && self.cursor_light_space == new_space {
             return;
         }
         self.cursor_light = light;
+        self.cursor_light_space = new_space;
         self.cursor_light_observers
             .clone()
             .retain(|callback| callback(self, cx));
@@ -3612,10 +3661,23 @@ impl Window {
         self.paint_compositor_layer(crate::CompositorLayer::Overlay, f)
     }
 
-    /// Returns the compositor-owned cursor light position in compositor
-    /// logical coordinates, when the platform supplies one.
+    /// Returns the compositor-owned cursor light position, when the platform
+    /// supplies one.
+    ///
+    /// The coordinate space of the position is reported separately by
+    /// [`Self::cursor_light_space`]; it is not inferred from the position.
     pub fn cursor_light_position(&self) -> Option<Point<Pixels>> {
         self.cursor_light
+    }
+
+    /// Returns the coordinate space of the current compositor cursor light
+    /// position, when the platform supplies one.
+    ///
+    /// `Global` indicates the meniscus v2 `cursor_light` event (compositor
+    /// logical coordinates). `SurfaceLocal` indicates the meniscus v5
+    /// `surface_local_cursor_light` event (surface-local logical pixels).
+    pub fn cursor_light_space(&self) -> Option<gpui::CursorLightSpace> {
+        self.cursor_light_space
     }
 
     /// Registers a callback invoked when the compositor cursor light changes.
@@ -10734,6 +10796,53 @@ mod tests {
         assert!(
             test_window.frame_wake_count() > baseline || callback_ran.get(),
             "a frame request with pending next-frame callbacks must either run them or re-arm the frame source"
+        );
+    }
+
+    /// An inactive window stays throttled at `inactive_frame_interval` when
+    /// idle, but bypasses it when an active animation frame is requested.
+    #[gpui::test]
+    fn test_inactive_window_throttled_until_active_animation_frame(cx: &mut TestAppContext) {
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(
+                WindowOptions {
+                    inactive_frame_interval: Some(Duration::from_secs(3600)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| EmptyView),
+            )
+            .expect("open inactive test window");
+        let test_window = cx.test_window(window.into());
+        test_window.simulate_active_status_change(false);
+
+        // Warm up so the initial scene build does not confound the throttle
+        // check, and capture the draw count right after it.
+        test_window.simulate_frame_request(RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        });
+        let draws_idle = test_window.draw_count();
+
+        // Idle inactive window: throttled at inactive_frame_interval, so the
+        // immediate frame is deferred and not drawn.
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(
+            test_window.draw_count(),
+            draws_idle,
+            "an idle inactive window must be throttled at inactive_frame_interval"
+        );
+
+        // Request an active animation frame: bypasses the inactive throttle,
+        // so the frame is drawn instead of deferred.
+        window
+            .update(cx, |_, window, _| window.request_active_animation_frame())
+            .unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert!(
+            test_window.draw_count() > draws_idle,
+            "an active animation frame must bypass inactive_frame_interval and draw"
         );
     }
 

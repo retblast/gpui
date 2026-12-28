@@ -105,13 +105,13 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
-    FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
-    KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    AnyWindowHandle, Bounds, Capslock, CursorLightSpace, CursorStyle, DevicePixels,
+    ExternalDragPayload, FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow,
+    Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, TouchPhase,
+    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -1970,12 +1970,20 @@ impl Dispatch<MeniscusMaterialManagerV1, ()> for WaylandClientStatePtr {
         };
         match event {
             MaterialEvent::CursorLight { x, y } => {
-                window.set_cursor_light(Some(point(px(x as f32), px(y as f32))));
+                window.set_cursor_light(
+                    Some(point(px(x as f32), px(y as f32))),
+                    CursorLightSpace::Global,
+                );
             }
             MaterialEvent::SurfaceLocalCursorLight { x, y, .. } => {
-                window.set_cursor_light(Some(point(px(x as f32), px(y as f32))));
+                window.set_cursor_light(
+                    Some(point(px(x as f32), px(y as f32))),
+                    CursorLightSpace::SurfaceLocal,
+                );
             }
-            MaterialEvent::CursorLightLeave { .. } => window.set_cursor_light(None),
+            MaterialEvent::CursorLightLeave { .. } => {
+                window.set_cursor_light(None, CursorLightSpace::Global)
+            }
         }
     }
 }
