@@ -3588,7 +3588,7 @@ dependencies = [
 [[package]]
 name = "naga"
 version = "31.0.1"
-source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#bc77cdbbc9a3441af626400073eb57c0eb783bc2"
+source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#8e065252b280d2726c96c483b886503a1148e1bb"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -3625,7 +3625,7 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "31.0.1"
-source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#bc77cdbbc9a3441af626400073eb57c0eb783bc2"
+source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#8e065252b280d2726c96c483b886503a1148e1bb"
 dependencies = [
  "bytemuck",
  "hashbrown 0.17.2",
@@ -6314,7 +6314,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 [[package]]
 name = "wgpu"
 version = "31.0.1"
-source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#bc77cdbbc9a3441af626400073eb57c0eb783bc2"
+source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#8e065252b280d2726c96c483b886503a1148e1bb"
 dependencies = [
  "arrayvec",
  "bitflags",
@@ -6343,7 +6343,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "31.0.1"
-source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#bc77cdbbc9a3441af626400073eb57c0eb783bc2"
+source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#8e065252b280d2726c96c483b886503a1148e1bb"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -6378,7 +6378,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "31.0.1"
-source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#bc77cdbbc9a3441af626400073eb57c0eb783bc2"
+source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#8e065252b280d2726c96c483b886503a1148e1bb"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6386,7 +6386,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-emscripten"
 version = "31.0.1"
-source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#bc77cdbbc9a3441af626400073eb57c0eb783bc2"
+source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#8e065252b280d2726c96c483b886503a1148e1bb"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6394,7 +6394,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-linux-android-bsd"
 version = "31.0.1"
-source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#bc77cdbbc9a3441af626400073eb57c0eb783bc2"
+source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#8e065252b280d2726c96c483b886503a1148e1bb"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6402,7 +6402,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-wasm"
 version = "31.0.1"
-source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#bc77cdbbc9a3441af626400073eb57c0eb783bc2"
+source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#8e065252b280d2726c96c483b886503a1148e1bb"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6410,7 +6410,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows"
 version = "31.0.1"
-source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#bc77cdbbc9a3441af626400073eb57c0eb783bc2"
+source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#8e065252b280d2726c96c483b886503a1148e1bb"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6418,7 +6418,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "31.0.1"
-source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#bc77cdbbc9a3441af626400073eb57c0eb783bc2"
+source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#8e065252b280d2726c96c483b886503a1148e1bb"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -6471,7 +6471,7 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "31.0.1"
-source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#bc77cdbbc9a3441af626400073eb57c0eb783bc2"
+source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#8e065252b280d2726c96c483b886503a1148e1bb"
 dependencies = [
  "naga 31.0.1 (git+https://github.com/retblast/wgpu.git?branch=meniscus)",
  "wgpu-types",
@@ -6480,7 +6480,7 @@ dependencies = [
 [[package]]
 name = "wgpu-sync"
 version = "31.0.1"
-source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#bc77cdbbc9a3441af626400073eb57c0eb783bc2"
+source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#8e065252b280d2726c96c483b886503a1148e1bb"
 dependencies = [
  "cfg-if",
  "lock_api 0.4.14",
@@ -6493,7 +6493,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "31.0.1"
-source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#bc77cdbbc9a3441af626400073eb57c0eb783bc2"
+source = "git+https://github.com/retblast/wgpu.git?branch=meniscus#8e065252b280d2726c96c483b886503a1148e1bb"
 dependencies = [
  "bitflags",
  "bytemuck",
