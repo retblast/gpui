@@ -506,20 +506,21 @@ impl UiSnapshot {
     /// Computes what changed between `previous` and `self`. Nodes are
     /// matched by [`UiNodeRef`]; text runs by content.
     pub fn diff(&self, previous: &UiSnapshot) -> UiSnapshotDiff {
-        let _previous_keys: HashSet<&str> = previous
+        // Key semantic nodes by their stable accesskit_id, falling back to the
+        // ephemeral node_ref only when accesskit_id is empty.
+        let node_key = |node: &UiSemanticNode| -> String {
+            if node.accesskit_id.is_empty() {
+                node.node_ref.0.clone()
+            } else {
+                node.accesskit_id.clone()
+            }
+        };
+
+        let self_keys: HashSet<String> = self.semantic_nodes.iter().map(node_key).collect();
+        let previous_by_key: HashMap<String, &UiSemanticNode> = previous
             .semantic_nodes
             .iter()
-            .map(|node| node.node_ref.0.as_str())
-            .collect();
-        let self_keys: HashSet<&str> = self
-            .semantic_nodes
-            .iter()
-            .map(|node| node.node_ref.0.as_str())
-            .collect();
-        let previous_by_ref: HashMap<&str, &UiSemanticNode> = previous
-            .semantic_nodes
-            .iter()
-            .map(|node| (node.node_ref.0.as_str(), node))
+            .map(|node| (node_key(node), node))
             .collect();
 
         let mut added_nodes = Vec::new();
@@ -527,10 +528,17 @@ impl UiSnapshot {
         let mut changed_nodes = Vec::new();
 
         for node in &self.semantic_nodes {
-            let key = node.node_ref.0.as_str();
-            match previous_by_ref.get(key) {
+            let key = node_key(node);
+            // UiNodeSummary.key / UiNodeChange.key use the matched node's
+            // node_ref.0 (or accesskit_id when node_ref is unavailable).
+            let report_key = if node.accesskit_id.is_empty() {
+                node.node_ref.0.clone()
+            } else {
+                node.accesskit_id.clone()
+            };
+            match previous_by_key.get(&key) {
                 None => added_nodes.push(UiNodeSummary {
-                    key: key.to_string(),
+                    key: report_key,
                     role: node.role.clone(),
                     label: node.label.clone(),
                     value: node.value.clone(),
@@ -541,7 +549,7 @@ impl UiSnapshot {
                         || node.bounds != previous_node.bounds
                     {
                         changed_nodes.push(UiNodeChange {
-                            key: key.to_string(),
+                            key: report_key,
                             role: node.role.clone(),
                             old_label: previous_node.label.clone(),
                             new_label: node.label.clone(),
@@ -555,9 +563,14 @@ impl UiSnapshot {
             }
         }
         for node in &previous.semantic_nodes {
-            if !self_keys.contains(node.node_ref.0.as_str()) {
+            if !self_keys.contains(&node_key(node)) {
+                let report_key = if node.accesskit_id.is_empty() {
+                    node.node_ref.0.clone()
+                } else {
+                    node.accesskit_id.clone()
+                };
                 removed_nodes.push(UiNodeSummary {
-                    key: node.node_ref.0.clone(),
+                    key: report_key,
                     role: node.role.clone(),
                     label: node.label.clone(),
                     value: node.value.clone(),
@@ -575,28 +588,47 @@ impl UiSnapshot {
             .iter()
             .map(|run| run.text.as_str())
             .collect();
+        let mut seen_added: HashSet<&str> = HashSet::new();
         let mut added_text = Vec::new();
         for run in &self.text_runs {
-            if !previous_text.contains(run.text.as_str()) {
+            if !previous_text.contains(run.text.as_str())
+                && seen_added.insert(run.text.as_str())
+            {
                 added_text.push(run.text.clone());
             }
         }
+        let mut seen_removed: HashSet<&str> = HashSet::new();
         let mut removed_text = Vec::new();
         for run in &previous.text_runs {
-            if !self_text.contains(run.text.as_str()) {
+            if !self_text.contains(run.text.as_str())
+                && seen_removed.insert(run.text.as_str())
+            {
                 removed_text.push(run.text.clone());
             }
         }
 
-        let focus_changed = if previous.frame.focused_ref != self.frame.focused_ref {
-            Some((
-                previous
-                    .frame
-                    .focused_ref
-                    .as_ref()
-                    .map(|r| r.0.clone()),
-                self.frame.focused_ref.as_ref().map(|r| r.0.clone()),
-            ))
+        let resolve_focus = |snapshot: &UiSnapshot, r: &UiNodeRef| -> String {
+            snapshot
+                .semantic_nodes
+                .iter()
+                .find(|n| &n.node_ref == r)
+                .map(|n| {
+                    if n.accesskit_id.is_empty() {
+                        n.node_ref.0.clone()
+                    } else {
+                        n.accesskit_id.clone()
+                    }
+                })
+                .unwrap_or_else(|| r.0.clone())
+        };
+        let previous_focus = previous
+            .frame
+            .focused_ref
+            .as_ref()
+            .map(|r| resolve_focus(previous, r));
+        let self_focus = self.frame.focused_ref.as_ref().map(|r| resolve_focus(self, r));
+        let focus_changed = if previous_focus != self_focus {
+            Some((previous_focus, self_focus))
         } else {
             None
         };
@@ -1195,20 +1227,23 @@ mod tests {
         assert_eq!(diff.frame_to, 2);
         assert_eq!(
             diff.focus_changed,
-            Some((Some("e0".to_string()), Some("e2".to_string())))
+            Some((
+                Some("accesskit-0".to_string()),
+                Some("accesskit-2".to_string()),
+            ))
         );
         assert!(!diff.is_empty());
 
         assert_eq!(diff.added_nodes.len(), 1);
-        assert_eq!(diff.added_nodes[0].key, "e2");
+        assert_eq!(diff.added_nodes[0].key, "accesskit-2");
         assert_eq!(diff.added_nodes[0].label, Some("New".to_string()));
 
         assert_eq!(diff.removed_nodes.len(), 1);
-        assert_eq!(diff.removed_nodes[0].key, "e3");
+        assert_eq!(diff.removed_nodes[0].key, "accesskit-3");
 
         assert_eq!(diff.changed_nodes.len(), 1);
         let change = &diff.changed_nodes[0];
-        assert_eq!(change.key, "e0");
+        assert_eq!(change.key, "accesskit-0");
         assert_eq!(change.old_label, Some("Ok".to_string()));
         assert_eq!(change.new_label, Some("Okay".to_string()));
         assert_eq!(change.old_value, Some("1".to_string()));

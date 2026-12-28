@@ -8367,6 +8367,11 @@ impl Window {
     pub fn set_ui_snapshot_enabled(&mut self, enabled: bool) {
         if self.a11y.is_snapshot_active() != enabled {
             self.a11y.set_snapshot_active(enabled);
+            if !enabled {
+                self.rendered_frame.ui_text_runs.clear();
+                self.rendered_frame.ui_hitbox_owners.clear();
+                self.rendered_frame.records.clear_ui_trace();
+            }
             self.refresh();
         }
     }
@@ -8595,7 +8600,7 @@ impl Window {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+    pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) -> bool {
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
         if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {
@@ -8611,12 +8616,12 @@ impl Window {
                 .action_listeners
                 .insert(request.target_node, listeners);
             if matched {
-                return;
+                return true;
             }
         }
 
         // Fall back to built-in action handling.
-        match request.action {
+        let handled = match request.action {
             accesskit::Action::Click => {
                 if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
                     let center = bounds.center();
@@ -8635,6 +8640,9 @@ impl Window {
                     });
                     self.dispatch_event(mouse_down, cx);
                     self.dispatch_event(mouse_up, cx);
+                    true
+                } else {
+                    false
                 }
             }
             accesskit::Action::Focus => {
@@ -8642,10 +8650,14 @@ impl Window {
                     && let Some(handle) = cx.focus_handle_for_id(focus_id)
                 {
                     self.focus(&handle, cx);
+                    true
+                } else {
+                    false
                 }
             }
             accesskit::Action::Blur => {
                 self.blur(cx);
+                true
             }
             _ => {
                 log::debug!(
@@ -8653,8 +8665,10 @@ impl Window {
                     request.action,
                     request.target_node
                 );
+                false
             }
-        }
+        };
+        handled
     }
 
     /// Toggles the inspector mode on this window.

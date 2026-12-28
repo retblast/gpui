@@ -19,6 +19,8 @@ use crate::{
 };
 use crate::{AnyWindowHandle, App, UiSnapshotMode};
 
+pub(crate) const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+
 /// Line-delimited JSON request accepted by the UI snapshot socket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -127,12 +129,40 @@ fn parse_accesskit_action(raw: &str) -> Option<accesskit::Action> {
 }
 
 #[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum ReadLineStatus {
+    Eof,
+    Line,
+    TooLong,
+}
+
+#[cfg(unix)]
+fn read_line_bounded<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<ReadLineStatus> {
+    use std::io::{BufRead, Read};
+
+    buf.clear();
+    let mut limited = reader.by_ref().take(max_bytes as u64 + 1);
+    let read = limited.read_line(buf)?;
+    if read == 0 {
+        return Ok(ReadLineStatus::Eof);
+    }
+    if buf.len() > max_bytes {
+        return Ok(ReadLineStatus::TooLong);
+    }
+    Ok(ReadLineStatus::Line)
+}
+
+#[cfg(unix)]
 pub(crate) fn start_ui_snapshot_socket(
     path: PathBuf,
     handle: AnyWindowHandle,
     cx: &mut App,
 ) -> std::io::Result<UiSnapshotIpcHandle> {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
@@ -172,9 +202,19 @@ pub(crate) fn start_ui_snapshot_socket(
                             if !run_client.load(Ordering::SeqCst) {
                                 break;
                             }
-                            match reader.read_line(&mut line) {
-                                Ok(0) => break,
-                                Ok(_) => {
+                            match read_line_bounded(&mut reader, &mut line, MAX_IPC_LINE_BYTES) {
+                                Ok(ReadLineStatus::Eof) => break,
+                                Ok(ReadLineStatus::TooLong) => {
+                                    let resp = UiSnapshotIpcResponse::err(
+                                        "request line exceeds maximum length",
+                                    );
+                                    if let Ok(json) = serde_json::to_string(&resp) {
+                                        let _ = writeln!(stream, "{json}");
+                                        let _ = stream.flush();
+                                    }
+                                    break;
+                                }
+                                Ok(ReadLineStatus::Line) => {
                                     if line.trim().is_empty() {
                                         line.clear();
                                         continue;
@@ -326,7 +366,7 @@ pub(crate) fn start_ui_snapshot_socket(
                                 "unsupported action: {action}"
                             ));
                         };
-                        window.handle_a11y_action(
+                        let handled = window.handle_a11y_action(
                             accesskit::ActionRequest {
                                 action,
                                 target_tree: accesskit::TreeId::ROOT,
@@ -335,7 +375,7 @@ pub(crate) fn start_ui_snapshot_socket(
                             },
                             cx,
                         );
-                        UiSnapshotIpcResponse::ok(None)
+                        UiSnapshotIpcResponse::ok(Some(serde_json::json!({ "handled": handled })))
                     }
                 })
                 .unwrap_or_else(|_| UiSnapshotIpcResponse::err("window unavailable"));
@@ -429,5 +469,28 @@ mod tests {
         );
         assert_eq!(parse_accesskit_action("Unknown"), None);
         assert_eq!(parse_accesskit_action(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_read_line_bounded_enforces_limit() {
+        let mut reader = std::io::Cursor::new(b"{\"cmd\":\"ping\"}\n");
+        let mut buf = String::new();
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut buf, 64).unwrap(),
+            ReadLineStatus::Line
+        );
+        assert_eq!(buf, "{\"cmd\":\"ping\"}\n");
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut buf, 64).unwrap(),
+            ReadLineStatus::Eof
+        );
+
+        let oversized = vec![b'x'; MAX_IPC_LINE_BYTES + 128];
+        let mut big_reader = std::io::Cursor::new(oversized);
+        assert_eq!(
+            read_line_bounded(&mut big_reader, &mut buf, MAX_IPC_LINE_BYTES).unwrap(),
+            ReadLineStatus::TooLong
+        );
     }
 }

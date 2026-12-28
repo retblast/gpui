@@ -242,6 +242,11 @@ impl Default for FrameRecords {
 }
 
 impl FrameRecords {
+    pub(crate) fn clear_ui_trace(&mut self) {
+        self.ui_text_runs.clear();
+        self.ui_hitbox_owners.clear();
+    }
+
     pub(crate) fn root(&self) -> FrameRecordId {
         self.root
     }
