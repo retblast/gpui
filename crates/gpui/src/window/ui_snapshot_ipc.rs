@@ -310,7 +310,7 @@ pub(crate) fn start_ui_snapshot_socket(
                         mode,
                         include_hidden,
                     } => {
-                        window.draw_if_dirty(cx);
+                        window.draw(cx).clear(cx);
                         let snap = window.ui_snapshot(UiSnapshotOptions {
                             mode,
                             include_hidden,
@@ -323,7 +323,7 @@ pub(crate) fn start_ui_snapshot_socket(
                         }
                     }
                     UiSnapshotIpcRequest::ClickRef { node_ref } => {
-                        window.draw_if_dirty(cx);
+                        window.draw(cx).clear(cx);
                         let snap = window.ui_snapshot(UiSnapshotOptions {
                             mode: UiSnapshotMode::Layout,
                             include_hidden: false,
@@ -357,7 +357,7 @@ pub(crate) fn start_ui_snapshot_socket(
                         UiSnapshotIpcResponse::ok(Some(serde_json::json!({ "x": x, "y": y })))
                     }
                     UiSnapshotIpcRequest::HoverRef { node_ref } => {
-                        window.draw_if_dirty(cx);
+                        window.draw(cx).clear(cx);
                         let snap = window.ui_snapshot(UiSnapshotOptions {
                             mode: UiSnapshotMode::Layout,
                             include_hidden: false,

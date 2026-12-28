@@ -747,6 +747,7 @@ pub(crate) fn visual_summary_from_scene(scene: &Scene, scale_factor: f32) -> UiV
             BackgroundTag::LinearGradient => "linear_gradient",
             BackgroundTag::PatternSlash => "pattern_slash",
             BackgroundTag::Checkerboard => "checkerboard",
+            BackgroundTag::RadialLight => "radial_light",
         }
         .to_string();
         let background = match quad.background.tag {
@@ -1432,7 +1433,9 @@ mod tests {
             shape_bounds: Bounds::default(),
             shape_corner_radii: Corners::all(ScaledPixels(0.0)),
             inset: false.into(),
-            pad: 0,
+            cutout: Default::default(),
+            cutout_bounds: Default::default(),
+            cutout_corner_radii: Default::default(),
         });
         scene.underlines.push(Underline {
             order: 0,

@@ -1039,7 +1039,7 @@ impl VisualTestContext {
     pub fn set_ui_snapshot_enabled(&mut self, enabled: bool) {
         self.update(|window, cx| {
             window.set_ui_snapshot_enabled(enabled);
-            window.draw_if_dirty(cx);
+            window.draw(cx).clear(cx);
         });
     }
 
@@ -1047,7 +1047,7 @@ impl VisualTestContext {
     /// Redraws first if dirty so the snapshot reflects current state.
     pub fn ui_snapshot(&mut self, options: crate::UiSnapshotOptions) -> crate::UiSnapshot {
         self.update(|window, cx| {
-            window.draw_if_dirty(cx);
+            window.draw(cx).clear(cx);
             window.ui_snapshot(options)
         })
     }
@@ -1103,7 +1103,13 @@ impl VisualTestContext {
         let Some((x, y)) = snapshot.target_center(node_ref) else {
             return false;
         };
-        self.simulate_scroll(crate::point(crate::px(x), crate::px(y)), delta);
+        self.simulate_event(crate::ScrollEvent {
+            position: crate::point(crate::px(x), crate::px(y)),
+            delta: crate::ScrollDelta::Pixels(delta),
+            modifiers: Modifiers::default(),
+            touch_phase: crate::TouchPhase::Moved,
+            source: crate::ScrollSource::Pointer,
+        });
         true
     }
 

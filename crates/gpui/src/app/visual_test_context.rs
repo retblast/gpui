@@ -350,7 +350,7 @@ impl VisualTestAppContext {
     pub fn set_ui_snapshot_enabled(&mut self, window: AnyWindowHandle, enabled: bool) {
         self.update_window(window, |_, window, cx| {
             window.set_ui_snapshot_enabled(enabled);
-            window.draw_if_dirty(cx);
+            window.draw(cx).clear(cx);
         })
         .expect("failed to toggle UI snapshot capture");
     }
@@ -363,7 +363,7 @@ impl VisualTestAppContext {
         options: crate::UiSnapshotOptions,
     ) -> crate::UiSnapshot {
         self.update_window(window, |_, window, cx| {
-            window.draw_if_dirty(cx);
+            window.draw(cx).clear(cx);
             window.ui_snapshot(options)
         })
         .expect("failed to capture UI snapshot")
