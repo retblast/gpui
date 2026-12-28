@@ -2358,6 +2358,7 @@ dependencies = [
  "ashpd",
  "async-io",
  "async-process",
+ "bitflags",
  "bytemuck",
  "calloop",
  "calloop-wayland-source",

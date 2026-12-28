@@ -159,8 +159,9 @@ pub use color::{
     solid_background, swap_rgba_pa_to_bgra, transparent_black, transparent_white, white, yellow,
 };
 pub use compositor::{
-    CompositorLayer, CompositorLayerElement, CompositorLayerSplit, CompositorRegion, CompositorTag,
-    MAX_COMPOSITOR_REGIONS, compositor_layer, normalize_compositor_regions,
+    CompositorLayer, CompositorLayerElement, CompositorLayerSplit, CompositorRegion,
+    CompositorRegionBatch, CompositorTag, MAX_COMPOSITOR_REGIONS, compositor_layer,
+    normalize_compositor_regions,
 };
 pub use easing::{
     bounce, ease_in_out, ease_out_quint, heartbeat, linear, pulsating_between, quadratic,

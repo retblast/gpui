@@ -87,6 +87,17 @@ pub struct CompositorRegion {
     pub radius: f32,
     /// Opaque semantic key interpreted by the compositor.
     pub tag: CompositorTag,
+    /// Version 6 optional surface-local clip rectangle as
+    /// `(clip_x, clip_y, clip_w, clip_h)`.
+    ///
+    /// `None` means no additional clip. A nonpositive width or height means
+    /// the region is clipped only to the target surface, matching the
+    /// protocol. GPUI intersects this rectangle with the region and the
+    /// surface before forwarding it.
+    pub clip_rect: Option<[f32; 4]>,
+    /// Version 6 explicit stacking elevation. Higher values composite above
+    /// lower values. The version 3/5 constructor defaults to 0.
+    pub z_order: i32,
 }
 
 impl CompositorRegion {
@@ -107,6 +118,32 @@ impl CompositorRegion {
             height,
             radius,
             tag: tag.into(),
+            clip_rect: None,
+            z_order: 0,
+        }
+    }
+
+    /// Creates a version 6 managed region with an optional clip rectangle and
+    /// an explicit stacking elevation.
+    pub fn new_v6(
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        radius: f32,
+        tag: impl Into<CompositorTag>,
+        clip_rect: Option<[f32; 4]>,
+        z_order: i32,
+    ) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+            radius,
+            tag: tag.into(),
+            clip_rect,
+            z_order,
         }
     }
 
@@ -131,10 +168,36 @@ impl CompositorRegion {
         {
             return None;
         }
-        let left = self.x.max(0.);
-        let top = self.y.max(0.);
-        let right = (self.x + self.width).min(surface_width);
-        let bottom = (self.y + self.height).min(surface_height);
+        let clip = self
+            .clip_rect
+            .filter(|clip| clip.iter().all(|value| value.is_finite()));
+        let [clip_x, clip_y, clip_w, clip_h] = clip.unwrap_or([0., 0., 0., 0.]);
+        let output_clip_rect = if clip.is_some() { self.clip_rect } else { None };
+        let has_clip = clip_w > 0. && clip_h > 0.;
+        let left = if has_clip {
+            self.x.max(clip_x)
+        } else {
+            self.x.max(0.)
+        };
+        let top = if has_clip {
+            self.y.max(clip_y)
+        } else {
+            self.y.max(0.)
+        };
+        let right = if has_clip {
+            (self.x + self.width)
+                .min(clip_x + clip_w)
+                .min(surface_width)
+        } else {
+            (self.x + self.width).min(surface_width)
+        };
+        let bottom = if has_clip {
+            (self.y + self.height)
+                .min(clip_y + clip_h)
+                .min(surface_height)
+        } else {
+            (self.y + self.height).min(surface_height)
+        };
         let width = right - left;
         let height = bottom - top;
         if width <= 0. || height <= 0. {
@@ -152,6 +215,8 @@ impl CompositorRegion {
             height,
             radius,
             tag: self.tag,
+            clip_rect: output_clip_rect,
+            z_order: self.z_order,
         })
     }
 }
@@ -207,6 +272,29 @@ impl CompositorLayerSplit {
         enabled: true,
         overlay_interactive: true,
     };
+}
+
+/// A normalized compositor region batch for one layer and protocol version.
+///
+/// The Linux backend compares this together with the target `wl_surface` id.
+/// A recreated overlay surface has a new object id even when the regions are
+/// unchanged, so it still needs a fresh batch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompositorRegionBatch {
+    /// The layer the regions belong to.
+    pub layer: CompositorLayer,
+    /// The Meniscus protocol version used to encode the batch.
+    pub version: u32,
+    /// Normalized regions in protocol order.
+    pub regions: Vec<CompositorRegion>,
+}
+
+impl CompositorRegionBatch {
+    /// Returns `true` when `last` describes the same layer, protocol version
+    /// and region batch, so the caller can skip redundant emissions.
+    pub fn is_redundant(&self, last: Option<&Self>) -> bool {
+        last.is_some_and(|last| last == self)
+    }
 }
 
 /// Paints an element tree into the overlay compositor layer.
@@ -346,6 +434,98 @@ mod tests {
         assert_eq!(CompositorTag::from("glass").as_str(), "glass");
         assert_eq!(CompositorTag::from("glass".to_string()).as_str(), "glass");
         assert_eq!(CompositorTag::new("glass").to_string(), "glass");
+    }
+
+    #[test]
+    fn test_compositor_region_v6_clip_and_z_order_survive_normalization() {
+        let surface = size(px(200.), px(100.));
+        let region = CompositorRegion::new_v6(
+            10.,
+            10.,
+            150.,
+            150.,
+            99.,
+            "glass",
+            Some([20., 20., 100., 100.]),
+            7,
+        );
+        let normalized = normalize_compositor_regions(&[region], surface);
+        assert_eq!(normalized.len(), 1);
+        let normalized = &normalized[0];
+        assert_eq!(normalized.x, 20.);
+        assert_eq!(normalized.y, 20.);
+        assert_eq!(normalized.width, 100.);
+        assert_eq!(normalized.height, 80.);
+        assert_eq!(normalized.radius, 40.);
+        assert_eq!(normalized.clip_rect, Some([20., 20., 100., 100.]));
+        assert_eq!(normalized.z_order, 7);
+
+        let no_clip = CompositorRegion::new_v6(0., 0., 10., 20., 4., "frost", None, -3);
+        let normalized = normalize_compositor_regions(&[no_clip], surface);
+        assert_eq!(normalized[0].clip_rect, None);
+        assert_eq!(normalized[0].z_order, -3);
+
+        let surface_only = CompositorRegion::new_v6(
+            10.,
+            10.,
+            150.,
+            150.,
+            0.,
+            "glass",
+            Some([50., 50., 0., 100.]),
+            1,
+        );
+        let normalized = normalize_compositor_regions(&[surface_only], surface);
+        assert_eq!(normalized[0].x, 10.);
+        assert_eq!(normalized[0].y, 10.);
+        assert_eq!(normalized[0].width, 150.);
+        assert_eq!(normalized[0].height, 90.);
+        assert_eq!(normalized[0].clip_rect, Some([50., 50., 0., 100.]));
+    }
+
+    #[test]
+    fn test_compositor_region_batch_unchanged_no_op() {
+        let regions = vec![
+            CompositorRegion::new_v6(1., 2., 3., 4., 5., "glass", Some([0., 0., 10., 10.]), 2),
+            CompositorRegion::new(6., 7., 8., 9., 1., "frost"),
+        ];
+        let batch = CompositorRegionBatch {
+            layer: CompositorLayer::Overlay,
+            version: 6,
+            regions: regions.clone(),
+        };
+        assert!(batch.is_redundant(Some(&batch)));
+        assert!(!batch.is_redundant(None));
+
+        let changed_clip = CompositorRegionBatch {
+            regions: vec![
+                CompositorRegion::new_v6(1., 2., 3., 4., 5., "glass", Some([1., 2., 10., 10.]), 2),
+                regions[1].clone(),
+            ],
+            ..batch
+        };
+        assert!(!batch.is_redundant(Some(&changed_clip)));
+
+        let changed_z_order = CompositorRegionBatch {
+            regions: vec![
+                CompositorRegion::new_v6(1., 2., 3., 4., 5., "glass", Some([0., 0., 10., 10.]), 3),
+                regions[1].clone(),
+            ],
+            ..batch
+        };
+        assert!(!batch.is_redundant(Some(&changed_z_order)));
+
+        let changed_layer = CompositorRegionBatch {
+            layer: CompositorLayer::Base,
+            ..batch.clone()
+        };
+        assert!(!batch.is_redundant(Some(&changed_layer)));
+
+        let changed_version = CompositorRegionBatch {
+            version: 5,
+            ..batch.clone()
+        };
+        assert!(!batch.is_redundant(Some(&changed_version)));
     }
 
     struct Empty;

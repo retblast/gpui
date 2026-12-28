@@ -314,7 +314,8 @@ impl Globals {
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
             subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
-            material_manager: globals.bind(&qh, 1..=3, ()).ok(),
+            // Accept v6 managed regions while keeping the v1-v4 fallback paths.
+            material_manager: globals.bind(&qh, 1..=6, ()).ok(),
             kde_blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
@@ -1948,17 +1949,33 @@ impl Dispatch<MeniscusMaterialManagerV1, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let MaterialEvent::CursorLight { x, y } = event;
         let client = this.get_client();
-        let window = {
-            let state = client.borrow();
-            state
-                .keyboard_focused_window
-                .clone()
-                .or_else(|| state.mouse_focused_window.clone())
+        let window = match event {
+            MaterialEvent::CursorLight { .. } => {
+                let state = client.borrow();
+                state
+                    .keyboard_focused_window
+                    .clone()
+                    .or_else(|| state.mouse_focused_window.clone())
+            }
+            MaterialEvent::SurfaceLocalCursorLight { ref surface, .. }
+            | MaterialEvent::CursorLightLeave { ref surface } => {
+                let surface = surface.id();
+                let mut state = client.borrow_mut();
+                get_window(&mut state, &surface)
+            }
         };
-        if let Some(window) = window {
-            window.set_cursor_light(Some(point(px(x as f32), px(y as f32))));
+        let Some(window) = window else {
+            return;
+        };
+        match event {
+            MaterialEvent::CursorLight { x, y } => {
+                window.set_cursor_light(Some(point(px(x as f32), px(y as f32))));
+            }
+            MaterialEvent::SurfaceLocalCursorLight { x, y, .. } => {
+                window.set_cursor_light(Some(point(px(x as f32), px(y as f32))));
+            }
+            MaterialEvent::CursorLightLeave { .. } => window.set_cursor_light(None),
         }
     }
 }

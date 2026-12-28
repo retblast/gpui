@@ -72,6 +72,7 @@ parking_lot.workspace = true
 smallvec.workspace = true
 url.workspace = true
 uuid.workspace = true
+bitflags.workspace = true
 
 # Always used
 oo7 = { workspace = true, features = [
