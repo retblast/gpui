@@ -87,6 +87,7 @@ mod prompts;
 mod replay;
 mod style;
 mod tab_stop;
+mod ui_snapshot;
 
 pub use a11y::A11ySubtreeBuilder;
 use focus::AnyWindowFocusListener;
@@ -101,6 +102,11 @@ pub use native_view::NativeView;
 use native_view::NativeViewState;
 #[cfg(debug_assertions)]
 pub use style::DebugBelow;
+pub use ui_snapshot::{
+    UiColor, UiFrameMeta, UiHitboxInfo, UiNodeChange, UiNodeRef, UiNodeSummary, UiQuadInfo,
+    UiRect, UiSemanticNode, UiSnapshot, UiSnapshotDiff, UiSnapshotMode, UiSnapshotOptions,
+    UiTextRunInfo, UiVisualSummary,
+};
 use tab_stop::TabStopMap;
 
 use self::a11y::A11y;
@@ -2621,11 +2627,20 @@ impl Window {
             inspector: None,
             #[cfg(feature = "profiler")]
             debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
-            a11y: A11y::new(
-                a11y_active_flag,
-                accessibility_force_disabled,
-                initial_window_title,
-            ),
+            a11y: {
+                let mut a11y = A11y::new(
+                    a11y_active_flag,
+                    accessibility_force_disabled,
+                    initial_window_title,
+                );
+                if matches!(
+                    std::env::var("GPUI_UI_SNAPSHOT").as_deref(),
+                    Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES")
+                ) {
+                    a11y.set_snapshot_active(true);
+                }
+                a11y
+            },
         })
     }
 
@@ -4610,7 +4625,8 @@ impl Window {
         self.a11y.sync_active_flag();
         let a11y_active_end_of_frame = self.a11y.is_active();
 
-        let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
+        let should_send_a11y_update =
+            a11y_active_start_of_frame && a11y_active_end_of_frame && self.a11y.is_os_active();
 
         if a11y_active_start_of_frame {
             // Harvest frame metadata for the debug dump while the live window
@@ -8311,6 +8327,68 @@ impl Window {
     /// Debug representation of the last frame's accessibility information.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
         self.a11y.debug_tree_json()
+    }
+
+    /// Enables or disables UI snapshot capture for this window.
+    ///
+    /// When enabled, GPUI builds the accessibility tree on every frame even if
+    /// no OS screen reader is attached, without sending platform accessibility
+    /// updates unless an OS screen reader is active. Can also be enabled at
+    /// startup with `GPUI_UI_SNAPSHOT=1`.
+    pub fn set_ui_snapshot_enabled(&mut self, enabled: bool) {
+        if self.a11y.is_snapshot_active() != enabled {
+            self.a11y.set_snapshot_active(enabled);
+            self.refresh();
+        }
+    }
+
+    /// Returns whether UI snapshot capture is enabled for this window.
+    pub fn is_ui_snapshot_enabled(&self) -> bool {
+        self.a11y.is_snapshot_active()
+    }
+
+    /// Captures a structured snapshot of the window's last rendered UI frame.
+    pub fn ui_snapshot(&self, options: UiSnapshotOptions) -> UiSnapshot {
+        let mut next_ref = 1usize;
+        let (semantic_nodes, focused_ref, active_descendant_ref, frame_number) =
+            self.a11y.snapshot_semantic_data(&mut next_ref);
+        let node_count = semantic_nodes.len();
+
+        let visuals = if matches!(options.mode, UiSnapshotMode::Full) {
+            Some(ui_snapshot::visual_summary_from_scene(
+                &self.rendered_frame.scene,
+            ))
+        } else {
+            None
+        };
+
+        UiSnapshot {
+            mode: options.mode,
+            frame: UiFrameMeta {
+                frame_number,
+                window_title: {
+                    let title = self.platform_window.get_title();
+                    if title.is_empty() { None } else { Some(title) }
+                },
+                viewport_width: self.viewport_size.width.0,
+                viewport_height: self.viewport_size.height.0,
+                scale_factor: self.scale_factor,
+                focused_ref,
+                active_descendant_ref,
+                tab_stop_count: self.rendered_frame.tab_stops.tab_stop_count(),
+                node_count,
+            },
+            semantic_nodes,
+            hitboxes: Vec::new(),
+            text_runs: Vec::new(),
+            visuals,
+        }
+    }
+
+    /// Captures a structured snapshot of the window's last rendered UI frame
+    /// and serializes it as pretty-printed JSON.
+    pub fn ui_snapshot_json(&self, options: UiSnapshotOptions) -> String {
+        self.ui_snapshot(options).to_json()
     }
 
     /// Register a listener for an accessibility action on a specific node.

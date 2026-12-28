@@ -137,6 +137,9 @@ pub(crate) struct A11y {
     /// Updated by AccessKit using callbacks provided to the adapter. Can change
     /// halfway through a frame.
     active_flag: Arc<AtomicBool>,
+    /// Whether UI snapshot capture has forced accessibility tree building on
+    /// for this window, independent of whether an OS screen reader is attached.
+    snapshot_active: bool,
     /// Whether a11y features are active for *this specific frame*.
     ///
     /// At the start of each frame, we load [`Self::active_flag`] (using
@@ -195,6 +198,7 @@ impl A11y {
         Self {
             force_disabled,
             active_flag,
+            snapshot_active: false,
             active_this_frame: false,
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
@@ -235,7 +239,19 @@ impl A11y {
     /// See the docs for [`Self::active_flag`] and [`Self::active_this_frame`]
     /// for more commentary.
     pub(crate) fn sync_active_flag(&mut self) {
-        self.active_this_frame = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
+        self.active_this_frame = self.is_os_active() || self.snapshot_active;
+    }
+
+    pub(crate) fn is_os_active(&self) -> bool {
+        self.is_enabled() && self.active_flag.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_snapshot_active(&mut self, active: bool) {
+        self.snapshot_active = active;
+    }
+
+    pub(crate) fn is_snapshot_active(&self) -> bool {
+        self.snapshot_active
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -425,6 +441,116 @@ impl A11y {
 
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
         self.debug.to_json()
+    }
+
+    /// Converts the last captured accessibility tree update into semantic
+    /// snapshot nodes with ephemeral `e{index}` references.
+    pub(crate) fn snapshot_semantic_data(
+        &self,
+        next_ref_index: &mut usize,
+    ) -> (
+        Vec<super::ui_snapshot::UiSemanticNode>,
+        Option<super::ui_snapshot::UiNodeRef>,
+        Option<super::ui_snapshot::UiNodeRef>,
+        u64,
+    ) {
+        use super::ui_snapshot::{UiNodeRef, UiRect, UiSemanticNode};
+
+        let Some(update) = self.debug.last_tree_update.as_ref() else {
+            return (Vec::new(), None, None, self.debug.frame_number);
+        };
+
+        let mut refs: FxHashMap<NodeId, UiNodeRef> = FxHashMap::default();
+        for (id, _) in &update.nodes {
+            let node_ref = UiNodeRef::new(*next_ref_index);
+            *next_ref_index += 1;
+            refs.insert(*id, node_ref);
+        }
+
+        let mut parents: FxHashMap<NodeId, UiNodeRef> = FxHashMap::default();
+        for (id, node) in &update.nodes {
+            if let Some(parent_ref) = refs.get(id).cloned() {
+                for child_id in node.children() {
+                    parents.insert(*child_id, parent_ref.clone());
+                }
+            }
+        }
+
+        let focused_id = self.debug.last_gpui_focus;
+        let active_descendant_id = self.debug.last_active_descendant;
+
+        let mut out = Vec::with_capacity(update.nodes.len());
+        for (id, node) in &update.nodes {
+            let Some(node_ref) = refs.get(id).cloned() else {
+                continue;
+            };
+            let children = node
+                .children()
+                .iter()
+                .filter_map(|child| refs.get(child).cloned())
+                .collect();
+
+            let mut next_action = 0u8;
+            let supported_actions: Vec<String> = std::iter::from_fn(move || {
+                let action = Action::n(next_action)?;
+                next_action += 1;
+                Some(action)
+            })
+            .filter(|action| node.supports_action(*action))
+            .map(|action| format!("{action:?}"))
+            .collect();
+
+            #[cfg(debug_assertions)]
+            let (view, element_id, source_location, synthetic) = self
+                .debug
+                .last_node_info
+                .get(id)
+                .map(|info| {
+                    (
+                        info.view.map(str::to_string),
+                        info.element_id.clone(),
+                        info.source_location.map(|loc| loc.to_string()),
+                        info.synthetic,
+                    )
+                })
+                .unwrap_or((None, None, None, false));
+            #[cfg(not(debug_assertions))]
+            let (view, element_id, source_location, synthetic) = (None, None, None, false);
+
+            out.push(UiSemanticNode {
+                node_ref,
+                accesskit_id: id.0.to_string(),
+                parent: parents.get(id).cloned(),
+                children,
+                role: format!("{:?}", node.role()),
+                label: node.label().map(str::to_string),
+                description: node.description().map(str::to_string),
+                value: node.value().map(str::to_string),
+                placeholder: node.placeholder().map(str::to_string),
+                tooltip: node.tooltip().map(str::to_string),
+                bounds: self.node_bounds.get(id).copied().map(UiRect::from_bounds),
+                is_focused: focused_id == Some(*id),
+                selected: node.is_selected(),
+                expanded: node.is_expanded(),
+                toggled: node.toggled().map(|v| format!("{v:?}")),
+                numeric_value: node.numeric_value(),
+                supported_actions,
+                view,
+                element_id,
+                source_location,
+                synthetic,
+            });
+        }
+
+        let focused_ref = focused_id.and_then(|id| refs.get(&id).cloned());
+        let active_descendant_ref = active_descendant_id.and_then(|id| refs.get(&id).cloned());
+        (out, focused_ref, active_descendant_ref, self.debug.frame_number)
+    }
+
+    /// Maps an AccessKit `NodeId` string (as stored in `UiSemanticNode::accesskit_id`)
+    /// back to `accesskit::NodeId`.
+    pub(crate) fn parse_node_id(raw: &str) -> Option<NodeId> {
+        raw.parse::<u64>().ok().map(NodeId)
     }
 }
 
