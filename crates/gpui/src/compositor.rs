@@ -375,7 +375,9 @@ impl From<CompositorLayerElement> for AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Context, Render, TestAppContext, div, point, prelude::*, px, size};
+    use crate::{
+        Context, CursorLightSpace, Render, TestAppContext, div, point, prelude::*, px, size,
+    };
 
     #[test]
     fn test_compositor_region_clips_and_clamps() {
@@ -615,20 +617,42 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_cursor_light_updates_window_property(cx: &mut TestAppContext) {
+    fn test_cursor_light_space_is_not_collapsed(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| Empty);
         let platform = cx.test_window(window.into());
-        let light = Some(point(px(12.), px(34.)));
-        platform.simulate_cursor_light(light);
+
+        // Global (meniscus v2) cursor light is reported in global coordinates.
+        platform.simulate_cursor_light(Some(point(px(12.), px(34.))), CursorLightSpace::Global);
         window
             .update(cx, |_, window, _| {
-                assert_eq!(window.cursor_light_position(), light);
+                assert_eq!(
+                    window.cursor_light_position(),
+                    Some(point(px(12.), px(34.)))
+                );
+                assert_eq!(window.cursor_light_space(), Some(CursorLightSpace::Global));
             })
             .unwrap();
-        platform.simulate_cursor_light(None);
+
+        // A surface-local (meniscus v5) cursor light keeps its own space; it
+        // must not silently be treated as global just because it shares the
+        // window's single cursor light slot.
+        platform.simulate_cursor_light(Some(point(px(5.), px(6.))), CursorLightSpace::SurfaceLocal);
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(window.cursor_light_position(), Some(point(px(5.), px(6.))));
+                assert_eq!(
+                    window.cursor_light_space(),
+                    Some(CursorLightSpace::SurfaceLocal)
+                );
+            })
+            .unwrap();
+
+        // CursorLightLeave clears the light regardless of space.
+        platform.simulate_cursor_light(None, CursorLightSpace::SurfaceLocal);
         window
             .update(cx, |_, window, _| {
                 assert_eq!(window.cursor_light_position(), None);
+                assert_eq!(window.cursor_light_space(), None);
             })
             .unwrap();
     }

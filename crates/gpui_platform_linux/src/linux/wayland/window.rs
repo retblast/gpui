@@ -39,12 +39,12 @@ use crate::linux::{
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, CompositorLayer, CompositorLayerSplit, CompositorRegion,
-    CompositorRegionBatch, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility,
+    CompositorRegionBatch, Corners, CursorLightSpace, Decorations, DevicePixels,
+    ExternalDragPayload, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     normalize_compositor_regions,
     popup::PopupOptions,
@@ -74,7 +74,7 @@ pub(crate) struct Callbacks {
     close: Option<Box<dyn FnOnce()>>,
     appearance_changed: Option<Box<dyn FnMut()>>,
     button_layout_changed: Option<Box<dyn FnMut()>>,
-    cursor_light_change: Option<Box<dyn FnMut(Option<Point<Pixels>>)>>,
+    cursor_light_change: Option<Box<dyn FnMut(Option<Point<Pixels>>, CursorLightSpace)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -135,6 +135,7 @@ pub(super) struct WaylandWindowState {
     last_compositor_target: Option<ObjectId>,
     last_compositor_batch: Option<CompositorRegionBatch>,
     cursor_light: Option<Point<Pixels>>,
+    cursor_light_space: Option<CursorLightSpace>,
     buffer_scale: i32,
     title: String,
     app_id: Option<String>,
@@ -702,6 +703,7 @@ impl WaylandWindowState {
             last_compositor_target: None,
             last_compositor_batch: None,
             cursor_light: None,
+            cursor_light_space: None,
             buffer_scale: 1,
             title: title.to_string(),
             app_id: options.app_id,
@@ -1535,14 +1537,17 @@ impl WaylandWindowStatePtr {
         self.request_redraw();
     }
 
-    pub(crate) fn set_cursor_light(&self, light: Option<Point<Pixels>>) {
-        if self.state.borrow().cursor_light == light {
+    pub(crate) fn set_cursor_light(&self, light: Option<Point<Pixels>>, space: CursorLightSpace) {
+        if self.state.borrow().cursor_light == light
+            && self.state.borrow().cursor_light_space == Some(space)
+        {
             return;
         }
         self.state.borrow_mut().cursor_light = light;
+        self.state.borrow_mut().cursor_light_space = Some(space);
         let callback = self.callbacks.borrow_mut().cursor_light_change.take();
         if let Some(mut fun) = callback {
-            fun(light);
+            fun(light, space);
             self.callbacks.borrow_mut().cursor_light_change = Some(fun);
         }
     }
@@ -2061,7 +2066,7 @@ impl WaylandWindowStatePtr {
         }
         self.state.borrow_mut().active = focus;
         if !focus {
-            self.set_cursor_light(None);
+            self.set_cursor_light(None, CursorLightSpace::Global);
         }
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
@@ -2434,7 +2439,14 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().cursor_light
     }
 
-    fn on_cursor_light_change(&self, callback: Box<dyn FnMut(Option<Point<Pixels>>)>) {
+    fn cursor_light_space(&self) -> Option<CursorLightSpace> {
+        self.borrow().cursor_light_space
+    }
+
+    fn on_cursor_light_change(
+        &self,
+        callback: Box<dyn FnMut(Option<Point<Pixels>>, CursorLightSpace)>,
+    ) {
         self.0.callbacks.borrow_mut().cursor_light_change = Some(callback);
     }
 
