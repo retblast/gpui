@@ -22,7 +22,7 @@ use calloop::{
 use calloop_wayland_source::WaylandSource;
 use filedescriptor::Pipe;
 use gpui_util::{ResultExt as _, collections::FxHashMap};
-use http_client::Url;
+
 use smallvec::SmallVec;
 use wayland_backend::client::ObjectId;
 use wayland_backend::protocol::WEnum;
@@ -96,7 +96,10 @@ use crate::linux::{
     modifiers_from_xkb, new_xkb_context, open_uri_internal, read_fd_with_timeout,
     reveal_path_internal,
     wayland::{
-        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
+        clipboard::{
+            Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, encode_uri_list,
+            parse_uri_list,
+        },
         cursor::Cursor,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
         to_shape,
@@ -534,15 +537,12 @@ pub(crate) struct ExternalDrag {
 }
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
-    paths
+    let paths: Vec<PathBuf> = paths
         .entries()
         .iter()
-        .filter_map(|(path, _)| Url::from_file_path(path).ok())
-        .fold(String::new(), |mut list, url| {
-            list.push_str(url.as_str());
-            list.push_str("\r\n");
-            list
-        })
+        .map(|(path, _)| path.clone())
+        .collect();
+    encode_uri_list(&paths)
 }
 
 struct ClickState {
@@ -3071,17 +3071,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                 }
                             };
 
-                            let paths: SmallVec<[_; 2]> = file_list
-                                .lines()
-                                .filter_map(|path| Url::parse(path).log_err())
-                                .filter_map(|url| match url.to_file_path() {
-                                    Ok(url) => Some(url),
-                                    Err(()) => {
-                                        log::error!("Failed turn {url:?} into a file path");
-                                        None
-                                    }
-                                })
-                                .collect();
+                            let paths: SmallVec<[_; 2]> = parse_uri_list(&file_list).into();
                             let position = Point::new(x.into(), y.into());
 
                             // Prevent dropping text from other programs.
@@ -3195,7 +3185,10 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
             (DataSourceKind::Clipboard, wl_data_source::Event::Cancelled) => {
                 data_source.destroy();
             }
-            (DataSourceKind::Drag, wl_data_source::Event::Send { fd, .. }) => {
+            (DataSourceKind::Drag, wl_data_source::Event::Send { mime_type, fd }) => {
+                if mime_type != FILE_LIST_MIME_TYPE {
+                    return;
+                }
                 let Some(external_drag) = state.external_drag.as_ref() else {
                     return;
                 };

@@ -2,7 +2,10 @@ use std::{
     fs::File,
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    path::PathBuf,
 };
+
+use url::Url;
 
 use calloop::{LoopHandle, PostAction};
 use filedescriptor::Pipe;
@@ -298,6 +301,32 @@ impl Clipboard {
     }
 }
 
+/// Parse a `text/uri-list` payload into a list of local file paths.
+///
+/// Handles CRLF and LF line endings, ignores blank lines and RFC 2483
+/// comment lines, and percent-decodes `file://` URIs. Non-`file://`
+/// schemes are ignored.
+pub(crate) fn parse_uri_list(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| Url::parse(line).ok())
+        .filter_map(|url| url.to_file_path().ok())
+        .collect()
+}
+
+/// Encode a list of local file paths as a `text/uri-list` payload.
+pub(crate) fn encode_uri_list(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .filter_map(|path| Url::from_file_path(path).ok())
+        .fold(String::new(), |mut list, url| {
+            list.push_str(url.as_str());
+            list.push_str("\r\n");
+            list
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +339,39 @@ mod tests {
         assert_eq!(Clipboard::mime_types(&image), [png.format.mime_type()]);
         let text = ClipboardItem::new_string("hello".into());
         assert_eq!(Clipboard::mime_types(&text), TEXT_MIME_TYPES);
+    }
+
+    #[test]
+    fn parse_uri_list_handles_endings_comments_blanks() {
+        let text = "# comment\r\nfile:///tmp/a.txt\r\n\r\nfile:///tmp/b.txt\n";
+        let paths = parse_uri_list(text);
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")]
+        );
+    }
+
+    #[test]
+    fn uri_list_round_trips_special_chars() {
+        let path = PathBuf::from("/tmp/a b#c%d?e.txt");
+        let encoded = encode_uri_list(std::slice::from_ref(&path));
+        let parsed = parse_uri_list(&encoded);
+        assert_eq!(parsed, vec![path]);
+    }
+
+    #[test]
+    fn uri_list_ignores_non_file_schemes() {
+        let text = "http://example.com/x\nfile:///tmp/y.txt";
+        let paths = parse_uri_list(text);
+        assert_eq!(paths, vec![PathBuf::from("/tmp/y.txt")]);
+    }
+
+    #[test]
+    fn uri_list_unicode_round_trip() {
+        let path = PathBuf::from("/tmp/café.txt");
+        let encoded = encode_uri_list(std::slice::from_ref(&path));
+        let parsed = parse_uri_list(&encoded);
+        assert_eq!(parsed, vec![path]);
     }
 
     #[test]
