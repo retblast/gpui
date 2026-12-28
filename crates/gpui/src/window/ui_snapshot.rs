@@ -371,7 +371,7 @@ impl UiSnapshot {
     /// Computes what changed between `previous` and `self`. Nodes are
     /// matched by [`UiNodeRef`]; text runs by content.
     pub fn diff(&self, previous: &UiSnapshot) -> UiSnapshotDiff {
-        let previous_keys: HashSet<&str> = previous
+        let _previous_keys: HashSet<&str> = previous
             .semantic_nodes
             .iter()
             .map(|node| node.node_ref.0.as_str())

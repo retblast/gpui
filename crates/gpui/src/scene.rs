@@ -1391,6 +1391,11 @@ pub struct HitboxId(u64);
 impl HitboxId {
     pub(crate) const FIRST: Self = Self(0);
 
+    /// Returns the raw numeric identifier for this hitbox.
+    pub fn as_u64(self) -> u64 {
+        self.0
+    }
+
     pub(crate) fn next(self) -> Self {
         Self(self.0.wrapping_add(1))
     }

@@ -885,6 +885,7 @@ pub(crate) struct Frame {
     painted_images: Vec<ImageTileKey>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
+    pub(crate) ui_text_runs: Vec<frame_records::RecordedTextRun>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1063,6 +1064,10 @@ impl Frame {
         self.records.push_debug_bounds(selector, bounds);
     }
 
+    pub(crate) fn record_ui_text_run(&mut self, run: frame_records::RecordedTextRun) {
+        self.records.push_ui_text_run(run);
+    }
+
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
             focus: None,
@@ -1081,6 +1086,7 @@ impl Frame {
 
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: FxHashMap::default(),
+            ui_text_runs: Vec::new(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -4294,6 +4300,11 @@ impl Window {
         self.rendered_frame
             .records
             .collect_debug_bounds(&mut self.rendered_frame.debug_bounds);
+        if self.is_ui_snapshot_enabled() || !self.rendered_frame.ui_text_runs.is_empty() {
+            self.rendered_frame
+                .records
+                .collect_ui_text_runs(&mut self.rendered_frame.ui_text_runs);
+        }
 
         // Prepaint predicts native-view blocking for hover while painting;
         // after scene finish, the kept scene copy decides event delivery.
@@ -8347,12 +8358,95 @@ impl Window {
         self.a11y.is_snapshot_active()
     }
 
+    /// Records a painted text run for UI snapshot capture when enabled.
+    /// Does nothing and allocates nothing when UI snapshot capture is disabled.
+    pub(crate) fn record_ui_text_run(
+        &mut self,
+        text: &str,
+        bounds: Bounds<Pixels>,
+        font_size: f32,
+        color: Hsla,
+        truncated: bool,
+    ) {
+        if !self.is_ui_snapshot_enabled() || text.is_empty() {
+            return;
+        }
+        let content_mask = self.content_mask().bounds;
+        self.rendered_frame
+            .record_ui_text_run(frame_records::RecordedTextRun {
+                text: text.to_string(),
+                bounds,
+                content_mask,
+                font_size,
+                color,
+                truncated,
+            });
+    }
+
     /// Captures a structured snapshot of the window's last rendered UI frame.
     pub fn ui_snapshot(&self, options: UiSnapshotOptions) -> UiSnapshot {
         let mut next_ref = 1usize;
         let (semantic_nodes, focused_ref, active_descendant_ref, frame_number) =
             self.a11y.snapshot_semantic_data(&mut next_ref);
         let node_count = semantic_nodes.len();
+
+        let (hitboxes, text_runs) = match options.mode {
+            UiSnapshotMode::Semantic => (Vec::new(), Vec::new()),
+            UiSnapshotMode::Layout | UiSnapshotMode::Full => {
+                let mut hitboxes = Vec::new();
+                let mut collected_hitboxes = Vec::new();
+                self.rendered_frame.records.hitboxes_rev(|hitbox| {
+                    collected_hitboxes.push(hitbox);
+                    std::ops::ControlFlow::Continue(())
+                });
+                collected_hitboxes.reverse();
+                for hitbox in collected_hitboxes {
+                    let bounds = UiRect::from_bounds(hitbox.bounds);
+                    let content_mask = UiRect::from_bounds(hitbox.content_mask.bounds);
+                    let is_visible = bounds.is_visible_in(&content_mask);
+                    if !options.include_hidden && !is_visible {
+                        continue;
+                    }
+                    let is_clipped = bounds.is_clipped_by(&content_mask);
+                    let node_ref = UiNodeRef::new(next_ref);
+                    next_ref += 1;
+                    hitboxes.push(UiHitboxInfo {
+                        node_ref,
+                        hitbox_id: hitbox.id.as_u64(),
+                        bounds,
+                        content_mask,
+                        is_clipped,
+                        is_visible,
+                        behavior: format!("{:?}", hitbox.behavior),
+                        is_tab_stop: false,
+                    });
+                }
+
+                let mut text_runs = Vec::with_capacity(self.rendered_frame.ui_text_runs.len());
+                for run in &self.rendered_frame.ui_text_runs {
+                    let bounds = UiRect::from_bounds(run.bounds);
+                    let content_mask = UiRect::from_bounds(run.content_mask);
+                    let is_visible = bounds.is_visible_in(&content_mask);
+                    if !options.include_hidden && !is_visible {
+                        continue;
+                    }
+                    let is_clipped = bounds.is_clipped_by(&content_mask);
+                    let node_ref = UiNodeRef::new(next_ref);
+                    next_ref += 1;
+                    text_runs.push(UiTextRunInfo {
+                        node_ref,
+                        text: run.text.clone(),
+                        bounds,
+                        content_mask,
+                        is_clipped,
+                        font_size: run.font_size,
+                        color: UiColor::from_hsla(run.color),
+                        truncated: run.truncated,
+                    });
+                }
+                (hitboxes, text_runs)
+            }
+        };
 
         let visuals = if matches!(options.mode, UiSnapshotMode::Full) {
             Some(ui_snapshot::visual_summary_from_scene(
@@ -8379,8 +8473,8 @@ impl Window {
                 node_count,
             },
             semantic_nodes,
-            hitboxes: Vec::new(),
-            text_runs: Vec::new(),
+            hitboxes,
+            text_runs,
             visuals,
         }
     }

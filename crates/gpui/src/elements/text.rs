@@ -913,6 +913,32 @@ impl TextLayout {
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
+        if window.is_ui_snapshot_enabled() {
+            let (bounds, font_size, color, truncated) = {
+                let text_style = window.text_style();
+                let font_size = text_style.font_size.to_pixels(window.rem_size()).0;
+                let color = text_style.color;
+                let element_state = self.0.borrow();
+                if let Some(state) = element_state.as_ref() {
+                    if let Some(placement) = state.placement {
+                        let total_height: f32 = state
+                            .lines
+                            .iter()
+                            .map(|line| line.size(state.line_height).height.0)
+                            .sum();
+                        let truncated = total_height > placement.bounds.size.height.0 + 0.5;
+                        (Some(placement.bounds), font_size, color, truncated)
+                    } else {
+                        (None, font_size, color, false)
+                    }
+                } else {
+                    (None, font_size, color, false)
+                }
+            };
+            if let Some(bounds) = bounds {
+                window.record_ui_text_run(text, bounds, font_size, color, truncated);
+            }
+        }
         self.paint_lines(TextPaintPass::All, window, cx)
             .with_context(|| format!("failed to paint {text}"))
             .unwrap();
