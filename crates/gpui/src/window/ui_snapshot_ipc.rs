@@ -12,13 +12,14 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use crate::{AnyWindowHandle, App, UiSnapshotMode};
 #[cfg(unix)]
 use crate::{
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
-    UiNodeRef, UiSnapshotOptions, point, px,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, UiNodeRef,
+    UiSnapshotOptions, point, px,
 };
-use crate::{AnyWindowHandle, App, UiSnapshotMode};
 
+#[cfg(unix)]
 pub(crate) const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
 
 /// Line-delimited JSON request accepted by the UI snapshot socket.
@@ -483,10 +484,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn prepare_socket_path_refuses_regular_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "gpui-ui-snapshot-ipc-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("gpui-ui-snapshot-ipc-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("socket");
         std::fs::write(&path, b"keep").unwrap();

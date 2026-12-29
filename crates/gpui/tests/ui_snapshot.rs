@@ -51,7 +51,7 @@ impl Render for CounterView {
 
 #[gpui::test]
 fn ui_snapshot_toggle_capture_click_and_diff(cx: &mut TestAppContext) {
-    let (_view, mut cx) = cx.add_window_view(|_window, _cx| CounterView {
+    let (_view, cx) = cx.add_window_view(|_window, _cx| CounterView {
         count: 0,
         blocked: false,
     });
@@ -97,7 +97,7 @@ fn ui_snapshot_toggle_capture_click_and_diff(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn ui_click_ref_respects_blocking_overlay(cx: &mut TestAppContext) {
-    let (view, mut cx) = cx.add_window_view(|_window, _cx| CounterView {
+    let (view, cx) = cx.add_window_view(|_window, _cx| CounterView {
         count: 0,
         blocked: true,
     });
@@ -181,7 +181,7 @@ impl Render for SnapshotFeaturesView {
 
 #[gpui::test]
 fn ui_snapshot_owner_links_hitbox_and_text_to_semantic_node(cx: &mut TestAppContext) {
-    let (_view, mut cx) = cx.add_window_view(|_window, _cx| SnapshotFeaturesView {
+    let (_view, cx) = cx.add_window_view(|_window, _cx| SnapshotFeaturesView {
         blocked: false,
         clipped_overlay: false,
         unlabeled_text: false,
@@ -216,7 +216,7 @@ fn ui_snapshot_owner_links_hitbox_and_text_to_semantic_node(cx: &mut TestAppCont
 
 #[gpui::test]
 fn ui_snapshot_missing_semantic_count_for_unlabeled_text(cx: &mut TestAppContext) {
-    let (_view, mut cx) = cx.add_window_view(|_window, _cx| SnapshotFeaturesView {
+    let (_view, cx) = cx.add_window_view(|_window, _cx| SnapshotFeaturesView {
         blocked: false,
         clipped_overlay: false,
         unlabeled_text: true,
@@ -241,7 +241,7 @@ fn ui_snapshot_missing_semantic_count_for_unlabeled_text(cx: &mut TestAppContext
 
 #[gpui::test]
 fn ui_snapshot_button_occluded_by_blocking_overlay(cx: &mut TestAppContext) {
-    let (_view, mut cx) = cx.add_window_view(|_window, _cx| SnapshotFeaturesView {
+    let (_view, cx) = cx.add_window_view(|_window, _cx| SnapshotFeaturesView {
         blocked: true,
         clipped_overlay: false,
         unlabeled_text: false,
@@ -269,7 +269,7 @@ fn ui_snapshot_button_occluded_by_blocking_overlay(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn ui_snapshot_button_not_occluded_without_overlay(cx: &mut TestAppContext) {
-    let (_view, mut cx) = cx.add_window_view(|_window, _cx| SnapshotFeaturesView {
+    let (_view, cx) = cx.add_window_view(|_window, _cx| SnapshotFeaturesView {
         blocked: false,
         clipped_overlay: false,
         unlabeled_text: false,
@@ -294,7 +294,7 @@ fn ui_snapshot_button_not_occluded_without_overlay(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn ui_snapshot_clipped_blocking_overlay_does_not_occlude(cx: &mut TestAppContext) {
-    let (_view, mut cx) = cx.add_window_view(|_window, _cx| SnapshotFeaturesView {
+    let (_view, cx) = cx.add_window_view(|_window, _cx| SnapshotFeaturesView {
         blocked: false,
         clipped_overlay: true,
         unlabeled_text: false,

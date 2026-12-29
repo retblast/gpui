@@ -545,7 +545,12 @@ impl A11y {
 
         let focused_ref = focused_id.and_then(|id| refs.get(&id).cloned());
         let active_descendant_ref = active_descendant_id.and_then(|id| refs.get(&id).cloned());
-        (out, focused_ref, active_descendant_ref, self.debug.frame_number)
+        (
+            out,
+            focused_ref,
+            active_descendant_ref,
+            self.debug.frame_number,
+        )
     }
 
     /// Returns the AccessKit node id at the top of the prepaint stack, i.e. the

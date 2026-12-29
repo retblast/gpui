@@ -590,26 +590,18 @@ impl UiSnapshot {
             .iter()
             .map(|run| run.text.as_str())
             .collect();
-        let self_text: HashSet<&str> = self
-            .text_runs
-            .iter()
-            .map(|run| run.text.as_str())
-            .collect();
+        let self_text: HashSet<&str> = self.text_runs.iter().map(|run| run.text.as_str()).collect();
         let mut seen_added: HashSet<&str> = HashSet::new();
         let mut added_text = Vec::new();
         for run in &self.text_runs {
-            if !previous_text.contains(run.text.as_str())
-                && seen_added.insert(run.text.as_str())
-            {
+            if !previous_text.contains(run.text.as_str()) && seen_added.insert(run.text.as_str()) {
                 added_text.push(run.text.clone());
             }
         }
         let mut seen_removed: HashSet<&str> = HashSet::new();
         let mut removed_text = Vec::new();
         for run in &previous.text_runs {
-            if !self_text.contains(run.text.as_str())
-                && seen_removed.insert(run.text.as_str())
-            {
+            if !self_text.contains(run.text.as_str()) && seen_removed.insert(run.text.as_str()) {
                 removed_text.push(run.text.clone());
             }
         }
@@ -633,7 +625,11 @@ impl UiSnapshot {
             .focused_ref
             .as_ref()
             .map(|r| resolve_focus(previous, r));
-        let self_focus = self.frame.focused_ref.as_ref().map(|r| resolve_focus(self, r));
+        let self_focus = self
+            .frame
+            .focused_ref
+            .as_ref()
+            .map(|r| resolve_focus(self, r));
         let focus_changed = if previous_focus != self_focus {
             Some((previous_focus, self_focus))
         } else {
@@ -1042,26 +1038,37 @@ mod tests {
                 missing_semantic_count: 0,
             },
             semantic_nodes: vec![
-                test_node(0, Some("Ok"), Some(UiRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 50.0,
-                    height: 20.0,
-                })),
+                test_node(
+                    0,
+                    Some("Ok"),
+                    Some(UiRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 50.0,
+                        height: 20.0,
+                    }),
+                ),
                 test_node(1, Some("Cancel"), None),
             ],
-            hitboxes: vec![test_hitbox(1, UiRect {
-                x: 5.0,
-                y: 5.0,
-                width: 40.0,
-                height: 30.0,
-            })],
-            text_runs: vec![test_text_run(1, "hello world", UiRect {
-                x: 5.0,
-                y: 5.0,
-                width: 40.0,
-                height: 30.0,
-            })],
+            hitboxes: vec![test_hitbox(
+                1,
+                UiRect {
+                    x: 5.0,
+                    y: 5.0,
+                    width: 40.0,
+                    height: 30.0,
+                },
+            )],
+            text_runs: vec![test_text_run(
+                1,
+                "hello world",
+                UiRect {
+                    x: 5.0,
+                    y: 5.0,
+                    width: 40.0,
+                    height: 30.0,
+                },
+            )],
             visuals: None,
         };
         snapshot.frame.focused_ref = Some(UiNodeRef::new(0));
@@ -1084,8 +1091,14 @@ mod tests {
         assert!(text.is_some());
         assert!(snapshot.find_text_by_content("nope").is_none());
 
-        assert_eq!(snapshot.target_center(&UiNodeRef::new(0)), Some((25.0, 10.0)));
-        assert_eq!(snapshot.target_center(&UiNodeRef::new(1)), Some((25.0, 20.0)));
+        assert_eq!(
+            snapshot.target_center(&UiNodeRef::new(0)),
+            Some((25.0, 10.0))
+        );
+        assert_eq!(
+            snapshot.target_center(&UiNodeRef::new(1)),
+            Some((25.0, 20.0))
+        );
         assert_eq!(snapshot.target_center(&UiNodeRef::new(99)), None);
     }
 
@@ -1140,7 +1153,10 @@ mod tests {
             text_runs: Vec::new(),
             visuals: None,
         };
-        assert_eq!(snapshot.target_center(&UiNodeRef::new(1)), Some((10.0, 10.0)));
+        assert_eq!(
+            snapshot.target_center(&UiNodeRef::new(1)),
+            Some((10.0, 10.0))
+        );
         assert_eq!(snapshot.target_center(&UiNodeRef::new(2)), None);
     }
 
@@ -1194,28 +1210,40 @@ mod tests {
                 missing_semantic_count: 0,
             },
             semantic_nodes: vec![
-                test_node(0, Some("Ok"), Some(UiRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 50.0,
-                    height: 20.0,
-                })),
+                test_node(
+                    0,
+                    Some("Ok"),
+                    Some(UiRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 50.0,
+                        height: 20.0,
+                    }),
+                ),
                 test_node(3, Some("Gone"), None),
             ],
             hitboxes: Vec::new(),
             text_runs: vec![
-                test_text_run(0, "alpha", UiRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 20.0,
-                    height: 10.0,
-                }),
-                test_text_run(3, "gamma", UiRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 20.0,
-                    height: 10.0,
-                }),
+                test_text_run(
+                    0,
+                    "alpha",
+                    UiRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 20.0,
+                        height: 10.0,
+                    },
+                ),
+                test_text_run(
+                    3,
+                    "gamma",
+                    UiRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 20.0,
+                        height: 10.0,
+                    },
+                ),
             ],
             visuals: None,
         };
@@ -1269,18 +1297,26 @@ mod tests {
             ],
             hitboxes: Vec::new(),
             text_runs: vec![
-                test_text_run(0, "alpha", UiRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 20.0,
-                    height: 10.0,
-                }),
-                test_text_run(2, "beta", UiRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 20.0,
-                    height: 10.0,
-                }),
+                test_text_run(
+                    0,
+                    "alpha",
+                    UiRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 20.0,
+                        height: 10.0,
+                    },
+                ),
+                test_text_run(
+                    2,
+                    "beta",
+                    UiRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 20.0,
+                        height: 10.0,
+                    },
+                ),
             ],
             visuals: None,
         };

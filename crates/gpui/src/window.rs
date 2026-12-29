@@ -103,13 +103,13 @@ pub use native_view::NativeView;
 use native_view::NativeViewState;
 #[cfg(debug_assertions)]
 pub use style::DebugBelow;
-pub use ui_snapshot_ipc::{UiSnapshotIpcHandle, UiSnapshotIpcRequest, UiSnapshotIpcResponse};
+use tab_stop::TabStopMap;
 pub use ui_snapshot::{
     UiColor, UiFrameMeta, UiHitboxInfo, UiImageInfo, UiNativeViewInfo, UiNodeChange, UiNodeRef,
     UiNodeSummary, UiQuadInfo, UiRect, UiSemanticNode, UiShadowInfo, UiSnapshot, UiSnapshotDiff,
     UiSnapshotMode, UiSnapshotOptions, UiTextRunInfo, UiUnderlineInfo, UiVisualSummary,
 };
-use tab_stop::TabStopMap;
+pub use ui_snapshot_ipc::{UiSnapshotIpcHandle, UiSnapshotIpcRequest, UiSnapshotIpcResponse};
 
 use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
@@ -8537,8 +8537,7 @@ impl Window {
                     + text_runs
                         .iter()
                         .filter(|run| {
-                            run.bounds.is_visible_in(&run.content_mask)
-                                && run.owner_ref.is_none()
+                            run.bounds.is_visible_in(&run.content_mask) && run.owner_ref.is_none()
                         })
                         .count();
                 (hitboxes, text_runs, missing_semantic_count)
@@ -8600,7 +8599,11 @@ impl Window {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) -> bool {
+    pub(crate) fn handle_a11y_action(
+        &mut self,
+        request: accesskit::ActionRequest,
+        cx: &mut App,
+    ) -> bool {
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
         if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {

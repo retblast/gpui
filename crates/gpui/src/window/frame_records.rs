@@ -13,8 +13,6 @@ use super::{
     TooltipRequest,
     tab_stop::{TabStopMap, TabStopOperation},
 };
-#[cfg(any(test, feature = "test-support"))]
-use crate::{Bounds, Pixels};
 use crate::{
     Bounds as UiBounds, Hsla, MonochromeSprite, NativeViewId, Pixels as UiPixels, Scene,
     SharedString, WindowControlArea,
@@ -22,6 +20,8 @@ use crate::{
     key_dispatch::DispatchNodeId,
     scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
 };
+#[cfg(any(test, feature = "test-support"))]
+use crate::{Bounds, Pixels};
 use gpui_util::collections::{FxBuildHasher, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
 
