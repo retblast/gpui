@@ -172,10 +172,10 @@ impl DmabufImporter for WgpuDmabufImporter {
 
         let format = match image.format {
             gpui::DmabufFormat::Xrgb8888 | gpui::DmabufFormat::Argb8888 => {
-                wgpu::TextureFormat::Rgba8Unorm
+                wgpu::TextureFormat::Bgra8Unorm
             }
             gpui::DmabufFormat::Xbgr8888 | gpui::DmabufFormat::Abgr8888 => {
-                wgpu::TextureFormat::Bgra8Unorm
+                wgpu::TextureFormat::Rgba8Unorm
             }
         };
 

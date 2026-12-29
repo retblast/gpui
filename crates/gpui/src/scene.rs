@@ -130,7 +130,8 @@ impl Scene {
         self.paint_operations.clear();
         self.projective_depth = 0;
         self.has_projective_layers = false;
-        self.revision = 0;
+        // revision is monotonic: clear() must not reset it, so finish()
+        // always produces a revision distinct from every previous frame.
     }
 
     /// Structural revision of this scene, bumped once per `finish`.
@@ -1564,9 +1565,14 @@ mod tests {
         scene.finish();
         assert_eq!(scene.revision(), 1);
         scene.clear();
-        assert_eq!(scene.revision(), 0);
-        scene.finish();
         assert_eq!(scene.revision(), 1);
+        scene.finish();
+        assert_eq!(scene.revision(), 2);
+        for expected in 3..=5 {
+            scene.clear();
+            scene.finish();
+            assert_eq!(scene.revision(), expected);
+        }
     }
 
     fn square(x: f32) -> Bounds<ScaledPixels> {

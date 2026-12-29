@@ -756,6 +756,7 @@ impl WaylandWindowState {
     }
 
     fn set_buffer_scale(&mut self, factor: i32) {
+        self.invalidate_committed_revisions();
         self.buffer_scale = factor;
         self.surface.set_buffer_scale(factor);
         if let Some(overlay) = &self.overlay {
@@ -836,10 +837,18 @@ impl WaylandWindowState {
         overlay.surface.destroy();
     }
 
-    fn apply_overlay_input_region(&self) {
+    fn invalidate_committed_revisions(&mut self) {
+        self.last_committed_revisions = [None, None];
+        self.last_compositor_target = [None, None];
+        self.last_compositor_batch = [None, None];
+        self.compositor_regions_dirty = true;
+    }
+
+    fn apply_overlay_input_region(&mut self) {
         let Some(overlay) = &self.overlay else {
             return;
         };
+        self.compositor_regions_dirty = true;
         if self.compositor_layer_split.overlay_interactive {
             overlay.surface.set_input_region(None);
         } else {
@@ -1254,7 +1263,9 @@ impl WaylandWindow {
         let layer_unchanged = |revision: u64, animations: bool, layer: CompositorLayer| {
             !animations && state.last_committed_revisions[layer.index()] == Some(revision)
         };
-        let overlay_unchanged = overlay.is_some_and(|scene| {
+        // No overlay layer means no overlay work to skip; base must still
+        // be unchanged for the early return to apply.
+        let overlay_unchanged = overlay.map_or(true, |scene| {
             layer_unchanged(
                 scene.revision(),
                 scene.has_animations(),
@@ -2033,7 +2044,7 @@ impl WaylandWindowStatePtr {
                 renderer.update_drawable_size(device_bounds.size);
             }
             state.resize_overlay();
-            state.compositor_regions_dirty = true;
+            state.invalidate_committed_revisions();
             (state.bounds.size, state.scale)
         };
 
@@ -2545,6 +2556,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn toggle_fullscreen(&self) {
+        self.0.state.borrow_mut().invalidate_committed_revisions();
         let state = self.borrow();
         if let Some(toplevel) = state.surface_state.toplevel() {
             if !state.fullscreen {

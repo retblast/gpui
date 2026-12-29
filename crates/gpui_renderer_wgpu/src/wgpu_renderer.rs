@@ -109,8 +109,12 @@ impl TargetRegion {
     }
 }
 
+const MAX_PROJECTIVE_TARGETS: usize = 16;
+
 struct LayerTarget {
     size: Size<DevicePixels>,
+    depth: usize,
+    in_use: bool,
     view: wgpu::TextureView,
 }
 
@@ -1567,39 +1571,15 @@ impl WgpuRendererCore {
         region: TargetRegion,
         clear: wgpu::Color,
         depth: usize,
-        mut queries: Option<&mut (dyn FrameQueries + 'static)>,
+        queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         if depth == 0 {
             self.resources.projection_next_slot = 0;
-            let mut encoder =
-                self.resources
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("projective_encoder"),
-                    });
-            let result = self.record_projective_passes_into(
-                passes,
-                target,
-                region,
-                clear,
-                depth,
-                queries,
-                &mut encoder,
-            );
-            if result.is_ok() {
-                self.resources.queue.submit([encoder.finish()]);
-            } else {
-                drop(encoder);
-            }
-            result
-        } else {
-            // Nested calls are handled by record_projective_passes_into;
-            // reaching here would mean a second encoder for one batch.
-            unreachable!("nested projective passes use the shared encoder")
         }
+        self.record_projective_passes(passes, target, region, clear, depth, queries)
     }
 
-    fn record_projective_passes_into(
+    fn record_projective_passes(
         &mut self,
         passes: &[ProjectivePass],
         target: &wgpu::TextureView,
@@ -1607,27 +1587,18 @@ impl WgpuRendererCore {
         clear: wgpu::Color,
         depth: usize,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
-        encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()> {
         let empty = Scene::default();
-        self.record_frame_into(
-            &empty,
-            target,
-            region,
-            wgpu::LoadOp::Clear(clear),
-            None,
-            encoder,
-        )?;
+        self.record_frame(&empty, target, region, wgpu::LoadOp::Clear(clear), None)?;
         for paint in passes {
             match paint {
                 ProjectivePass::Draw(scene) => {
-                    self.record_frame_into(
+                    self.record_frame(
                         scene,
                         target,
                         region,
                         wgpu::LoadOp::Load,
                         queries.as_deref_mut(),
-                        encoder,
                     )?;
                 }
                 ProjectivePass::Composite(layer, children) => {
@@ -1636,22 +1607,34 @@ impl WgpuRendererCore {
                     }
                     let cropped = TargetRegion::cover(layer.source);
                     let source = self.projective_target(cropped.size, depth)?;
-                    self.record_projective_passes_into(
+                    self.record_projective_passes(
                         children,
                         &source,
                         cropped,
                         wgpu::Color::TRANSPARENT,
                         depth + 1,
                         None,
-                        encoder,
                     )?;
-                    self.composite_projective_layer(
-                        *layer, &source, cropped, target, region, encoder,
-                    );
+                    self.composite_projective_layer(*layer, &source, cropped, target, region)?;
+                    // The child pass has been submitted; the target is free.
+                    if let Some(entry) = self
+                        .resources
+                        .projective_targets
+                        .iter_mut()
+                        .find(|e| e.size == cropped.size && e.depth == depth)
+                    {
+                        entry.in_use = false;
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Capacity needed after handing out `slot` (0-based). Extracted so the
+    /// growth boundary is unit-testable without a device.
+    fn projection_capacity_for_slot(slot: usize) -> usize {
+        (slot + 1).next_power_of_two()
     }
 
     /// Hands out the next dynamic-offset slot in the persistent projection
@@ -1661,7 +1644,7 @@ impl WgpuRendererCore {
         let slot = self.resources.projection_next_slot;
         self.resources.projection_next_slot += 1;
         if slot >= self.resources.projection_slots {
-            let capacity = self.resources.projection_slots.max(1).next_power_of_two();
+            let capacity = Self::projection_capacity_for_slot(slot);
             let buffer = self
                 .resources
                 .device
@@ -1697,10 +1680,15 @@ impl WgpuRendererCore {
             "invalid projective target size: {size:?}"
         );
         let targets = &mut self.resources.projective_targets;
-        if let Some(entry) = targets.iter().find(|entry| entry.size == size) {
+        if let Some(entry) = targets
+            .iter_mut()
+            .find(|entry| entry.size == size && entry.depth == depth && !entry.in_use)
+        {
+            entry.in_use = true;
             return Ok(entry.view.clone());
         }
-        let _ = depth;
+        // Nested projections at different depths must not alias: a parent
+        // pass is still reading its target while a child renders into it.
         let texture = self
             .resources
             .device
@@ -1721,8 +1709,16 @@ impl WgpuRendererCore {
                 texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        if targets.len() >= MAX_PROJECTIVE_TARGETS {
+            // Evict the least-recently-used idle entry; if none idle, evict
+            // the oldest (its frame is already being recorded).
+            let idx = targets.iter().position(|e| !e.in_use).unwrap_or(0);
+            targets.remove(idx);
+        }
         let entry = LayerTarget {
             size,
+            depth,
+            in_use: true,
             view: view.clone(),
         };
         targets.push(entry);
@@ -1736,8 +1732,7 @@ impl WgpuRendererCore {
         source_region: TargetRegion,
         target: &wgpu::TextureView,
         target_region: TargetRegion,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
+    ) -> Result<()> {
         let (pipeline, atlas_sampler) = {
             let resources = &mut self.resources;
             let device = &resources.device;
@@ -1833,7 +1828,7 @@ impl WgpuRendererCore {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &uniform,
                         offset: uniform_offset,
-                        size: None,
+                        size: NonZeroU64::new(std::mem::size_of::<Projection>() as u64),
                     }),
                 },
                 wgpu::BindGroupEntry {
@@ -1853,6 +1848,12 @@ impl WgpuRendererCore {
         let top = (clip.top().0 - y).floor().clamp(0., viewport[1]) as u32;
         let bottom = (clip.bottom().0 - y).ceil().clamp(0., viewport[1]) as u32;
         if right > left && bottom > top {
+            let mut encoder =
+                self.resources
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("projective_composite_encoder"),
+                    });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
@@ -1869,7 +1870,10 @@ impl WgpuRendererCore {
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bindings, &[]);
             pass.draw(0..4, 0..1);
+            drop(pass);
+            self.resources.queue.submit([encoder.finish()]);
         }
+        Ok(())
     }
 
     fn record_frame(
@@ -3385,6 +3389,16 @@ mod tests {
     };
     #[cfg(target_os = "linux")]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+
+    #[test]
+    fn projection_capacity_grows_for_slots_0_to_4() {
+        let capacities: Vec<usize> = (0..=4)
+            .map(super::WgpuRendererCore::projection_capacity_for_slot)
+            .collect();
+        assert_eq!(capacities, vec![1, 2, 4, 4, 8]);
+        // Slot 1 must not alias slot 0's 256-byte slot.
+        assert!(capacities[1] * 256 > 256);
+    }
 
     #[cfg(target_os = "linux")]
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
