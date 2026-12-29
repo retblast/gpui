@@ -112,10 +112,29 @@ impl TargetRegion {
 const MAX_PROJECTIVE_TARGETS: usize = 16;
 
 struct LayerTarget {
+    id: u64,
     size: Size<DevicePixels>,
     depth: usize,
     in_use: bool,
-    view: wgpu::TextureView,
+    // Option only so unit tests can build entries without a device.
+    view: Option<wgpu::TextureView>,
+}
+
+impl LayerTarget {
+    fn release_by_id(targets: &mut [LayerTarget], id: u64) -> bool {
+        if let Some(entry) = targets.iter_mut().find(|entry| entry.id == id) {
+            entry.in_use = false;
+            return true;
+        }
+        false
+    }
+}
+
+/// Index to evict when the projective target pool is full. Idle entries
+/// are preferred; an in-use entry is never evicted, so `None` means the
+/// caller must fail instead of aliasing a live target.
+fn projective_target_eviction_index(in_use: &[bool]) -> Option<usize> {
+    in_use.iter().position(|&busy| !busy)
 }
 
 // The WGSL `Projection` struct in projective.wgsl must match this layout.
@@ -273,6 +292,7 @@ struct WgpuResources {
     instance_data: InstanceData,
     projective_pipeline: Option<wgpu::RenderPipeline>,
     projective_targets: Vec<LayerTarget>,
+    next_projective_target_id: u64,
     /// Persistent uniform buffer for projective composites, allocated in
     /// 256-byte dynamic-offset slots. Grows on demand; slots are handed
     /// out per composite and reset at the start of each projective batch.
@@ -1462,6 +1482,7 @@ impl WgpuRendererCore {
                 instance_data,
                 projective_pipeline: None,
                 projective_targets: Vec::new(),
+                next_projective_target_id: 0,
                 projection_buffer: None,
                 projection_slots: 0,
                 projection_next_slot: 0,
@@ -1606,25 +1627,25 @@ impl WgpuRendererCore {
                         continue;
                     }
                     let cropped = TargetRegion::cover(layer.source);
-                    let source = self.projective_target(cropped.size, depth)?;
-                    self.record_projective_passes(
-                        children,
-                        &source,
-                        cropped,
-                        wgpu::Color::TRANSPARENT,
-                        depth + 1,
-                        None,
-                    )?;
-                    self.composite_projective_layer(*layer, &source, cropped, target, region)?;
-                    // The child pass has been submitted; the target is free.
-                    if let Some(entry) = self
-                        .resources
-                        .projective_targets
-                        .iter_mut()
-                        .find(|e| e.size == cropped.size && e.depth == depth)
-                    {
-                        entry.in_use = false;
-                    }
+                    let (source, source_id) = self.projective_target(cropped.size, depth)?;
+                    let pass_result = self
+                        .record_projective_passes(
+                            children,
+                            &source,
+                            cropped,
+                            wgpu::Color::TRANSPARENT,
+                            depth + 1,
+                            None,
+                        )
+                        .and_then(|()| {
+                            self.composite_projective_layer(
+                                *layer, &source, cropped, target, region,
+                            )
+                        });
+                    // Release the exact target handed out above by id (even on
+                    // error): another idle entry may share (size, depth).
+                    LayerTarget::release_by_id(&mut self.resources.projective_targets, source_id);
+                    pass_result?;
                 }
             }
         }
@@ -1671,7 +1692,7 @@ impl WgpuRendererCore {
         &mut self,
         size: Size<DevicePixels>,
         depth: usize,
-    ) -> Result<wgpu::TextureView> {
+    ) -> Result<(wgpu::TextureView, u64)> {
         anyhow::ensure!(
             size.width.0 > 0
                 && size.height.0 > 0
@@ -1684,9 +1705,25 @@ impl WgpuRendererCore {
             .iter_mut()
             .find(|entry| entry.size == size && entry.depth == depth && !entry.in_use)
         {
+            let view = entry
+                .view
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("allocated projective target missing view"))?;
             entry.in_use = true;
-            return Ok(entry.view.clone());
+            return Ok((view, entry.id));
         }
+        // Check pool capacity before allocating a new GPU texture so we never
+        // waste an allocation or evict a live target that a pass is reading.
+        let evict_index = if targets.len() >= MAX_PROJECTIVE_TARGETS {
+            let Some(idx) = projective_target_eviction_index(
+                &targets.iter().map(|entry| entry.in_use).collect::<Vec<_>>(),
+            ) else {
+                anyhow::bail!("all {MAX_PROJECTIVE_TARGETS} projective targets are in use");
+            };
+            Some(idx)
+        } else {
+            None
+        };
         // Nested projections at different depths must not alias: a parent
         // pass is still reading its target while a child renders into it.
         let texture = self
@@ -1709,20 +1746,20 @@ impl WgpuRendererCore {
                 texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        if targets.len() >= MAX_PROJECTIVE_TARGETS {
-            // Evict the least-recently-used idle entry; if none idle, evict
-            // the oldest (its frame is already being recorded).
-            let idx = targets.iter().position(|e| !e.in_use).unwrap_or(0);
+        if let Some(idx) = evict_index {
             targets.remove(idx);
         }
+        let id = self.resources.next_projective_target_id;
+        self.resources.next_projective_target_id += 1;
         let entry = LayerTarget {
+            id,
             size,
             depth,
             in_use: true,
-            view: view.clone(),
+            view: Some(view.clone()),
         };
         targets.push(entry);
-        Ok(view)
+        Ok((view, id))
     }
 
     fn composite_projective_layer(
@@ -3398,6 +3435,53 @@ mod tests {
         assert_eq!(capacities, vec![1, 2, 4, 4, 8]);
         // Slot 1 must not alias slot 0's 256-byte slot.
         assert!(capacities[1] * 256 > 256);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn projective_target_release_releases_exact_id_when_size_and_depth_collide() {
+        use super::LayerTarget;
+        let size = Size {
+            width: DevicePixels(4),
+            height: DevicePixels(2),
+        };
+        let mut targets = vec![
+            LayerTarget {
+                id: 1,
+                size,
+                depth: 0,
+                in_use: true,
+                view: None,
+            },
+            LayerTarget {
+                id: 2,
+                size,
+                depth: 0,
+                in_use: true,
+                view: None,
+            },
+        ];
+        assert!(LayerTarget::release_by_id(&mut targets, 2));
+        // Only the handed-out entry is released; the other entry sharing
+        // (size, depth) must remain in use.
+        assert!(targets[0].in_use);
+        assert!(!targets[1].in_use);
+        // Releasing an unknown id is a no-op.
+        assert!(!LayerTarget::release_by_id(&mut targets, 99));
+    }
+
+    #[test]
+    fn projective_target_eviction_prefers_idle_and_never_evicts_in_use() {
+        assert_eq!(
+            super::projective_target_eviction_index(&[true, false, true]),
+            Some(1)
+        );
+        assert_eq!(
+            super::projective_target_eviction_index(&[false, true]),
+            Some(0)
+        );
+        assert_eq!(super::projective_target_eviction_index(&[true, true]), None);
+        assert_eq!(super::projective_target_eviction_index(&[]), None);
     }
 
     #[cfg(target_os = "linux")]

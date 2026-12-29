@@ -845,10 +845,13 @@ impl WaylandWindowState {
     }
 
     fn apply_overlay_input_region(&mut self) {
+        // Mark dirty unconditionally so every caller that may have
+        // changed overlay_interactive forces a commit, even when no
+        // overlay exists yet.
+        self.compositor_regions_dirty = true;
         let Some(overlay) = &self.overlay else {
             return;
         };
-        self.compositor_regions_dirty = true;
         if self.compositor_layer_split.overlay_interactive {
             overlay.surface.set_input_region(None);
         } else {
