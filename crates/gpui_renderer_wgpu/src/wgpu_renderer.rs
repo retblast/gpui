@@ -1583,7 +1583,7 @@ impl WgpuRendererCore {
                 region,
                 clear,
                 depth,
-                queries.as_deref_mut(),
+                queries,
                 &mut encoder,
             );
             if result.is_ok() {
