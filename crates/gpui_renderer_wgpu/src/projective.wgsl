@@ -38,30 +38,24 @@ struct Vertex {
     return Vertex(vec4(clip, 0., w), corner);
 }
 
-// Tent kernel weights for a five tap axis: 1, 4, 6, 4, 1.
-fn kernel_weight(index: i32) -> f32 {
-    var weights = array<f32, 5>(1., 4., 6., 4., 1.);
-    return weights[index + 2] / 16.;
-}
-
 // Sample the layer with a bounded blur. The layer holds premultiplied
 // colours, so averaging the samples keeps that alpha correct.
+// Five bilinear-offset taps (centre plus the four diagonals) approximate
+// the former 5x5 tent kernel at one fifth of the texture fetches; the
+// sampler's own filtering supplies the cross-axis smoothing.
 fn sample_blurred(uv: vec2<f32>) -> vec4<f32> {
     if (geometry.blur <= 0.0) {
         return textureSampleLevel(layer, layer_sampler, uv, 0.0);
     }
     let step = vec2<f32>(geometry.blur * 0.5) / geometry.source_size;
-    var total = vec4<f32>(0.0);
-    var weights = 0.0;
-    for (var y = -2; y <= 2; y = y + 1) {
-        for (var x = -2; x <= 2; x = x + 1) {
-            let weight = kernel_weight(x) * kernel_weight(y);
-            let offset = vec2<f32>(f32(x), f32(y)) * step;
-            total = total + textureSampleLevel(layer, layer_sampler, uv + offset, 0.0) * weight;
-            weights = weights + weight;
-        }
+    var total = textureSampleLevel(layer, layer_sampler, uv, 0.0) * 0.5;
+    for (var sign = -1; sign <= 1; sign = sign + 2) {
+        let offset = vec2<f32>(f32(sign), f32(sign)) * step;
+        total = total + textureSampleLevel(layer, layer_sampler, uv + offset, 0.0) * 0.125;
+        total = total
+            + textureSampleLevel(layer, layer_sampler, uv + vec2<f32>(f32(sign), -f32(sign)) * step, 0.0) * 0.125;
     }
-    return total / weights;
+    return total;
 }
 
 // Coverage of one rounded face, in source pixels.

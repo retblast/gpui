@@ -130,10 +130,17 @@ pub(super) struct WaylandWindowState {
     pub(super) surface: wl_surface::WlSurface,
     overlay: Option<WaylandOverlay>,
     compositor_layer_split: CompositorLayerSplit,
-    compositor_regions: Vec<CompositorRegion>,
-    compositor_region_layer: CompositorLayer,
-    last_compositor_target: Option<ObjectId>,
-    last_compositor_batch: Option<CompositorRegionBatch>,
+    /// Regions per layer, indexed by `CompositorLayer::index()`. Stored
+    /// separately so a base and an overlay can carry different regions.
+    compositor_regions_by_layer: [Vec<CompositorRegion>; 2],
+    compositor_regions_dirty: bool,
+    /// Last `Scene::revision` committed per layer; `None` before the first
+    /// commit of that layer.
+    last_committed_revisions: [Option<u64>; 2],
+    /// Last compositor surface and region batch sent per layer, used to
+    /// skip redundant managed-region emissions.
+    last_compositor_target: [Option<ObjectId>; 2],
+    last_compositor_batch: [Option<CompositorRegionBatch>; 2],
     cursor_light: Option<Point<Pixels>>,
     cursor_light_space: Option<CursorLightSpace>,
     buffer_scale: i32,
@@ -698,10 +705,11 @@ impl WaylandWindowState {
             surface,
             overlay: None,
             compositor_layer_split: CompositorLayerSplit::default(),
-            compositor_regions: Vec::new(),
-            compositor_region_layer: CompositorLayer::Base,
-            last_compositor_target: None,
-            last_compositor_batch: None,
+            compositor_regions_by_layer: [Vec::new(), Vec::new()],
+            compositor_regions_dirty: false,
+            last_committed_revisions: [None, None],
+            last_compositor_target: [None, None],
+            last_compositor_batch: [None, None],
             cursor_light: None,
             cursor_light_space: None,
             buffer_scale: 1,
@@ -808,12 +816,18 @@ impl WaylandWindowState {
             renderer,
         });
         self.apply_overlay_input_region();
+        self.last_committed_revisions[CompositorLayer::Overlay.index()] = None;
+        self.last_compositor_target[CompositorLayer::Overlay.index()] = None;
+        self.last_compositor_batch[CompositorLayer::Overlay.index()] = None;
     }
 
     fn disable_overlay(&mut self) {
         let Some(mut overlay) = self.overlay.take() else {
             return;
         };
+        self.last_committed_revisions[CompositorLayer::Overlay.index()] = None;
+        self.last_compositor_target[CompositorLayer::Overlay.index()] = None;
+        self.last_compositor_batch[CompositorLayer::Overlay.index()] = None;
         overlay.renderer.destroy();
         overlay.subsurface.destroy();
         if let Some(viewport) = overlay.viewport.take() {
@@ -1003,21 +1017,25 @@ impl WaylandWindowState {
         }
     }
 
-    fn sync_compositor_regions(&mut self) -> bool {
-        let Some(target) = self.compositor_surface(self.compositor_region_layer) else {
+    fn sync_compositor_regions(&mut self, layer: CompositorLayer) -> bool {
+        let Some(target) = self.compositor_surface(layer) else {
             return false;
         };
         let Some(manager) = self.globals.material_manager.clone() else {
             return false;
         };
-        let regions = normalize_compositor_regions(&self.compositor_regions, self.bounds.size);
+        let regions = normalize_compositor_regions(
+            &self.compositor_regions_by_layer[layer.index()],
+            self.bounds.size,
+        );
         let batch = CompositorRegionBatch {
-            layer: self.compositor_region_layer,
+            layer,
             version: manager.version(),
             regions: regions.clone(),
         };
-        let redundant = self.last_compositor_target == Some(target.id())
-            && batch.is_redundant(self.last_compositor_batch.as_ref());
+        let idx = layer.index();
+        let redundant = self.last_compositor_target[idx] == Some(target.id())
+            && batch.is_redundant(self.last_compositor_batch[idx].as_ref());
         if redundant {
             return false;
         }
@@ -1029,8 +1047,8 @@ impl WaylandWindowState {
             _ => self.send_legacy_material(&target, &regions, &manager),
         }
 
-        self.last_compositor_target = Some(target.id());
-        self.last_compositor_batch = Some(batch);
+        self.last_compositor_target[idx] = Some(target.id());
+        self.last_compositor_batch[idx] = Some(batch);
         true
     }
 
@@ -1223,6 +1241,36 @@ impl WaylandWindow {
             return gpui::DrawOutcome::Presented;
         }
 
+        // Sync compositor regions before drawing so the requests land in
+        // the same surface commit as this frame's buffers, not the next.
+        if state.compositor_regions_dirty {
+            state.compositor_regions_dirty = false;
+            state.sync_compositor_regions(CompositorLayer::Base);
+            state.sync_compositor_regions(CompositorLayer::Overlay);
+        }
+
+        // Skip committing a layer whose scene is unchanged and that has
+        // no animations to advance in place.
+        let layer_unchanged = |revision: u64, animations: bool, layer: CompositorLayer| {
+            !animations && state.last_committed_revisions[layer.index()] == Some(revision)
+        };
+        let overlay_unchanged = overlay.is_some_and(|scene| {
+            layer_unchanged(
+                scene.revision(),
+                scene.has_animations(),
+                CompositorLayer::Overlay,
+            )
+        });
+        if layer_unchanged(
+            base.revision(),
+            base.has_animations(),
+            CompositorLayer::Base,
+        ) && overlay_unchanged
+        {
+            state.redraw_requested = false;
+            return gpui::DrawOutcome::Presented;
+        }
+
         // Surface state changed during this GPUI tick is included in this presentation.
         state.redraw_requested = false;
         if state.pending_frame_callback.is_none() {
@@ -1231,8 +1279,12 @@ impl WaylandWindow {
         }
 
         let mut overlay_needs_redraw = false;
-        if let (Some(scene), Some(overlay)) = (overlay, state.overlay.as_mut()) {
+        if let (Some(scene), Some(overlay)) = (overlay, state.overlay.as_mut())
+            && !overlay_unchanged
+        {
             let presented = overlay.renderer.draw(scene);
+            state.last_committed_revisions[CompositorLayer::Overlay.index()] =
+                Some(scene.revision());
             overlay_needs_redraw = !presented || overlay.renderer.needs_redraw();
         }
 
@@ -1240,6 +1292,7 @@ impl WaylandWindow {
             return gpui::DrawOutcome::Presented;
         };
         let presented = renderer.draw(base);
+        state.last_committed_revisions[CompositorLayer::Base.index()] = Some(base.revision());
         if presented {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
@@ -1501,15 +1554,26 @@ impl WaylandWindowStatePtr {
     ) {
         let mut state = self.state.borrow_mut();
         let regions = normalize_compositor_regions(regions, state.bounds.size);
-        state.compositor_regions = regions;
-        state.compositor_region_layer = layer;
-        let changed = state.sync_compositor_regions();
+
+        if state.compositor_regions_by_layer[layer.index()] == regions {
+            return;
+        }
+        state.compositor_regions_by_layer[layer.index()] = regions;
+        state.compositor_regions_dirty = true;
+        // A frame already pending will sync the new regions before it
+        // draws, so don't arm a redundant redraw for it.
+        let frame_pending = state.redraw_requested
+            || state.pending_frame_callback.is_some()
+            || matches!(
+                self.frame_loop.get(),
+                FrameLoop::Scheduled
+                    | FrameLoop::Ticking
+                    | FrameLoop::RescheduleRequested
+                    | FrameLoop::AwaitingCallback
+                    | FrameLoop::RetryScheduled
+            );
         drop(state);
-        // Inside an active frame the draw that follows commits the batch.
-        // Outside one, a changed batch would otherwise sit until an
-        // unrelated redraw. Unchanged batches return false, so idle
-        // callers cause no redraw churn.
-        if changed && self.frame_loop.get() != FrameLoop::Ticking {
+        if !frame_pending {
             self.request_redraw();
         }
     }
@@ -1527,12 +1591,8 @@ impl WaylandWindowStatePtr {
         } else {
             state.disable_overlay();
         }
-        state.compositor_region_layer = if split.enabled {
-            CompositorLayer::Overlay
-        } else {
-            CompositorLayer::Base
-        };
-        state.sync_compositor_regions();
+
+        state.compositor_regions_dirty = true;
         drop(state);
         self.request_redraw();
     }
@@ -1973,7 +2033,7 @@ impl WaylandWindowStatePtr {
                 renderer.update_drawable_size(device_bounds.size);
             }
             state.resize_overlay();
-            state.sync_compositor_regions();
+            state.compositor_regions_dirty = true;
             (state.bounds.size, state.scale)
         };
 
@@ -2191,6 +2251,13 @@ impl PlatformWindow for WaylandWindow {
 
     fn is_maximized(&self) -> bool {
         self.borrow().maximized
+    }
+
+    fn supports_compositor_blur(&self) -> bool {
+        let state = self.borrow();
+        state.globals.background_effects_manager.is_some()
+            || state.globals.kde_blur_manager.is_some()
+            || state.globals.material_manager.is_some()
     }
 
     fn window_bounds(&self) -> WindowBounds {

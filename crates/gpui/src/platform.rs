@@ -59,10 +59,11 @@ mod visual_test;
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, AtlasTextureId, AtlasTextureKind, AtlasTile,
     BackgroundExecutor, Bounds, Corners, DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult,
-    Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
-    GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
-    PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
-    ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
+    DmabufImage, Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun,
+    ForegroundExecutor, GlyphId, GpuSpecs, Hsla, Image, ImageId, Keymap, LineLayout,
+    MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority, RenderGlyphParams,
+    RenderImageParams, RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size, Task,
+    TileId, Window, point, px, size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -1517,6 +1518,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
+    /// Whether the platform can blur the area behind this window through
+    /// a compositor protocol (ext-background-effect, kde-blur, or a
+    /// material manager). Default: no compositor blur.
+    fn supports_compositor_blur(&self) -> bool {
+        false
+    }
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
     fn show_window_menu(&self, _position: Point<Pixels>) {}
@@ -2209,6 +2216,13 @@ pub trait PlatformAtlas {
         Ok(tile.map(|tile| AtlasEntry { tile, svg_size }))
     }
 
+    /// Import a DMA-BUF as a dedicated texture and return its tile, or
+    /// `None` when this backend cannot import DMA-BUFs. The tile covers
+    /// the whole image at the origin. Default: no DMA-BUF support.
+    fn dmabuf_tile(&self, _image_id: ImageId, _dmabuf: &DmabufImage) -> Option<AtlasTile> {
+        None
+    }
+
     fn remove(&self, key: &AtlasKey);
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
@@ -2410,7 +2424,11 @@ impl AtlasBackend for HeadlessAtlasBackend {
         let tile_id = self.next_id;
         let bytes_per_pixel = match kind {
             AtlasTextureKind::Monochrome => 1,
-            AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
+            // Dmabuf textures are dedicated and never inserted here; 4
+            // keeps the accounting consistent if one ever is.
+            AtlasTextureKind::Polychrome
+            | AtlasTextureKind::Subpixel
+            | AtlasTextureKind::Dmabuf => 4,
         };
         let bytes = (size.width.0.max(0) as usize)
             .saturating_mul(size.height.0.max(0) as usize)

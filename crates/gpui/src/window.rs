@@ -2913,6 +2913,11 @@ impl Window {
         self.platform_window.is_maximized()
     }
 
+    /// Whether the compositor can blur the area behind this window.
+    pub fn supports_compositor_blur(&self) -> bool {
+        self.platform_window.supports_compositor_blur()
+    }
+
     /// Requests a window decoration style on X11 or Wayland.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn request_decorations(&self, decorations: WindowDecorations) {

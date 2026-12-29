@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use crate::WgpuDmabufImporter;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -16,7 +18,6 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use wgpu::util::DeviceExt as _;
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -268,6 +269,12 @@ struct WgpuResources {
     instance_data: InstanceData,
     projective_pipeline: Option<wgpu::RenderPipeline>,
     projective_targets: Vec<LayerTarget>,
+    /// Persistent uniform buffer for projective composites, allocated in
+    /// 256-byte dynamic-offset slots. Grows on demand; slots are handed
+    /// out per composite and reset at the start of each projective batch.
+    projection_buffer: Option<wgpu::Buffer>,
+    projection_slots: usize,
+    projection_next_slot: usize,
 }
 
 struct CachedTextureBindGroup {
@@ -468,6 +475,9 @@ impl WgpuRenderer {
 
         let atlas = Rc::new(WgpuAtlas::from_context(context));
 
+        #[cfg(target_os = "linux")]
+        atlas.set_dmabuf_importer(std::sync::Arc::new(WgpuDmabufImporter));
+
         Self::new_internal(
             Some(Rc::clone(&gpu_context)),
             context,
@@ -648,6 +658,9 @@ impl WgpuRenderer {
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Rc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
+        #[cfg(target_os = "linux")]
+        atlas.set_dmabuf_importer(std::sync::Arc::new(WgpuDmabufImporter));
+
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
             Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
         // Adapter selection configures the surface with this same configuration when it
@@ -1445,6 +1458,9 @@ impl WgpuRendererCore {
                 instance_data,
                 projective_pipeline: None,
                 projective_targets: Vec::new(),
+                projection_buffer: None,
+                projection_slots: 0,
+                projection_next_slot: 0,
             },
             atlas,
             gamma_offset,
@@ -1553,17 +1569,65 @@ impl WgpuRendererCore {
         depth: usize,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
+        if depth == 0 {
+            self.resources.projection_next_slot = 0;
+            let mut encoder =
+                self.resources
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("projective_encoder"),
+                    });
+            let result = self.record_projective_passes_into(
+                passes,
+                target,
+                region,
+                clear,
+                depth,
+                queries,
+                &mut encoder,
+            );
+            if result.is_ok() {
+                self.resources.queue.submit([encoder.finish()]);
+            } else {
+                drop(encoder);
+            }
+            result
+        } else {
+            // Nested calls are handled by record_projective_passes_into;
+            // reaching here would mean a second encoder for one batch.
+            unreachable!("nested projective passes use the shared encoder")
+        }
+    }
+
+    fn record_projective_passes_into(
+        &mut self,
+        passes: &[ProjectivePass],
+        target: &wgpu::TextureView,
+        region: TargetRegion,
+        clear: wgpu::Color,
+        depth: usize,
+        mut queries: Option<&mut (dyn FrameQueries + 'static)>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<()> {
         let empty = Scene::default();
-        self.record_frame(&empty, target, region, wgpu::LoadOp::Clear(clear), None)?;
+        self.record_frame_into(
+            &empty,
+            target,
+            region,
+            wgpu::LoadOp::Clear(clear),
+            None,
+            encoder,
+        )?;
         for paint in passes {
             match paint {
                 ProjectivePass::Draw(scene) => {
-                    self.record_frame(
+                    self.record_frame_into(
                         scene,
                         target,
                         region,
                         wgpu::LoadOp::Load,
                         queries.as_deref_mut(),
+                        encoder,
                     )?;
                 }
                 ProjectivePass::Composite(layer, children) => {
@@ -1572,19 +1636,52 @@ impl WgpuRendererCore {
                     }
                     let cropped = TargetRegion::cover(layer.source);
                     let source = self.projective_target(cropped.size, depth)?;
-                    self.render_projective_passes(
+                    self.record_projective_passes_into(
                         children,
                         &source,
                         cropped,
                         wgpu::Color::TRANSPARENT,
                         depth + 1,
                         None,
+                        encoder,
                     )?;
-                    self.composite_projective_layer(*layer, &source, cropped, target, region);
+                    self.composite_projective_layer(
+                        *layer, &source, cropped, target, region, encoder,
+                    );
                 }
             }
         }
         Ok(())
+    }
+
+    /// Hands out the next dynamic-offset slot in the persistent projection
+    /// uniform buffer, growing the buffer when the current one is full.
+    fn next_projection_slot(&mut self) -> (wgpu::Buffer, u64) {
+        const SLOT_SIZE: u64 = 256;
+        let slot = self.resources.projection_next_slot;
+        self.resources.projection_next_slot += 1;
+        if slot >= self.resources.projection_slots {
+            let capacity = self.resources.projection_slots.max(1).next_power_of_two();
+            let buffer = self
+                .resources
+                .device
+                .create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("projection_uniforms"),
+                    size: capacity as u64 * SLOT_SIZE,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            self.resources.projection_buffer = Some(buffer);
+            self.resources.projection_slots = capacity;
+        }
+        (
+            self.resources
+                .projection_buffer
+                .as_ref()
+                .expect("projection buffer just allocated")
+                .clone(),
+            slot as u64 * SLOT_SIZE,
+        )
     }
 
     fn projective_target(
@@ -1600,9 +1697,10 @@ impl WgpuRendererCore {
             "invalid projective target size: {size:?}"
         );
         let targets = &mut self.resources.projective_targets;
-        if let Some(entry) = targets.get(depth).filter(|entry| entry.size == size) {
+        if let Some(entry) = targets.iter().find(|entry| entry.size == size) {
             return Ok(entry.view.clone());
         }
+        let _ = depth;
         let texture = self
             .resources
             .device
@@ -1627,11 +1725,7 @@ impl WgpuRendererCore {
             size,
             view: view.clone(),
         };
-        if let Some(slot) = targets.get_mut(depth) {
-            *slot = entry;
-        } else {
-            targets.push(entry);
-        }
+        targets.push(entry);
         Ok(view)
     }
 
@@ -1642,43 +1736,48 @@ impl WgpuRendererCore {
         source_region: TargetRegion,
         target: &wgpu::TextureView,
         target_region: TargetRegion,
+        encoder: &mut wgpu::CommandEncoder,
     ) {
-        let resources = &mut self.resources;
-        let device = &resources.device;
-        let pipeline = resources.projective_pipeline.get_or_insert_with(|| {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("projective_composite"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("projective.wgsl").into()),
+        let (pipeline, atlas_sampler) = {
+            let resources = &mut self.resources;
+            let device = &resources.device;
+            let pipeline = resources.projective_pipeline.get_or_insert_with(|| {
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("projective_composite"),
+                    source: wgpu::ShaderSource::Wgsl(include_str!("projective.wgsl").into()),
+                });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("projective_composite"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vertex"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fragment"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: self.target_format,
+                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
             });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("projective_composite"),
-                layout: None,
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vertex"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fragment"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: self.target_format,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        });
+            (pipeline.clone(), resources.atlas_sampler.clone())
+        };
+        let device = self.resources.device.clone();
         let viewport = target_region.dimensions();
         let transform = layer.transform;
         let (mask_enabled, mask_radius, mask_bounds) = match layer.mask {
@@ -1721,18 +1820,21 @@ impl WgpuRendererCore {
             pad2: 0,
             mask_bounds,
         };
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("projection"),
-            contents: bytemuck::bytes_of(&geometry),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let (uniform, uniform_offset) = self.next_projection_slot();
+        self.resources
+            .queue
+            .write_buffer(&uniform, uniform_offset, bytemuck::bytes_of(&geometry));
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("projective_group"),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: uniform.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &uniform,
+                        offset: uniform_offset,
+                        size: None,
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -1740,7 +1842,7 @@ impl WgpuRendererCore {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
+                    resource: wgpu::BindingResource::Sampler(&atlas_sampler),
                 },
             ],
         });
@@ -1750,7 +1852,6 @@ impl WgpuRendererCore {
         let right = (clip.right().0 - x).ceil().clamp(0., viewport[0]) as u32;
         let top = (clip.top().0 - y).floor().clamp(0., viewport[1]) as u32;
         let bottom = (clip.bottom().0 - y).ceil().clamp(0., viewport[1]) as u32;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         if right > left && bottom > top {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1765,11 +1866,10 @@ impl WgpuRendererCore {
                 ..Default::default()
             });
             pass.set_scissor_rect(left, top, right - left, bottom - top);
-            pass.set_pipeline(pipeline);
+            pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bindings, &[]);
             pass.draw(0..4, 0..1);
         }
-        resources.queue.submit([encoder.finish()]);
     }
 
     fn record_frame(
@@ -1778,7 +1878,32 @@ impl WgpuRendererCore {
         frame_view: &wgpu::TextureView,
         region: TargetRegion,
         load_op: wgpu::LoadOp<wgpu::Color>,
+        queries: Option<&mut (dyn FrameQueries + 'static)>,
+    ) -> Result<()> {
+        let mut encoder =
+            self.resources
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("main_encoder"),
+                });
+        let result =
+            self.record_frame_into(scene, frame_view, region, load_op, queries, &mut encoder);
+        if result.is_ok() {
+            self.resources.queue.submit([encoder.finish()]);
+        } else {
+            drop(encoder);
+        }
+        result
+    }
+
+    fn record_frame_into(
+        &mut self,
+        scene: &Scene,
+        frame_view: &wgpu::TextureView,
+        region: TargetRegion,
+        load_op: wgpu::LoadOp<wgpu::Color>,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
+        encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()> {
         let size = region.size;
         let mut instance_offset = 0;
@@ -1825,13 +1950,6 @@ impl WgpuRendererCore {
         // indices in `scene.quads` on both transports, which the quad depths
         // rely on.
         debug_assert_eq!(instance_bindings.quads.first_instance, 0);
-
-        let mut encoder =
-            self.resources()
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("main_encoder"),
-                });
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1971,9 +2089,6 @@ impl WgpuRendererCore {
             }
         }
 
-        self.resources()
-            .queue
-            .submit(std::iter::once(encoder.finish()));
         Ok(())
     }
 
@@ -2096,7 +2211,21 @@ impl WgpuRendererCore {
             .retain(|texture_id, _| texture_ids.contains(texture_id));
 
         for texture_id in texture_ids {
-            let Some(texture_info) = self.atlas.get_texture_info(texture_id) else {
+            // DMA-BUF sprites bind their dedicated texture, imported at
+            // paint time. A missing entry means the import was dropped or
+            // failed; skip the batch, as draw_sprites already does for
+            // missing bind groups.
+            let texture_info = if texture_id.kind == gpui::AtlasTextureKind::Dmabuf {
+                self.atlas
+                    .get_dmabuf_texture(gpui::ImageId(texture_id.index as usize))
+                    .map(|info| crate::WgpuTextureInfo {
+                        view: info.view,
+                        generation: info.generation,
+                    })
+            } else {
+                self.atlas.get_texture_info(texture_id)
+            };
+            let Some(texture_info) = texture_info else {
                 self.resources_mut()
                     .atlas_texture_bind_groups
                     .remove(&texture_id);
@@ -2133,7 +2262,7 @@ impl WgpuRendererCore {
         if range.is_empty() {
             return;
         }
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(&pipeline);
         pass.set_bind_group(1, &instances.bind_group, &[]);
         pass.draw(
             0..4,
@@ -2158,7 +2287,7 @@ impl WgpuRendererCore {
         let Some(texture) = resources.atlas_texture_bind_groups.get(&texture_id) else {
             return Ok(());
         };
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(&pipeline);
         pass.set_bind_group(1, &sprite_instances.bind_group, &[]);
         pass.set_bind_group(2, &texture.bind_group, &[]);
         pass.draw(
@@ -3389,6 +3518,14 @@ mod tests {
     #[test]
     fn storage_buffer_shader_is_valid_wgsl() {
         validate_wgsl(STORAGE_BUFFER_SHADERS, naga::valid::Capabilities::empty());
+    }
+
+    #[test]
+    fn projective_shader_is_valid_wgsl() {
+        validate_wgsl(
+            include_str!("projective.wgsl"),
+            naga::valid::Capabilities::empty(),
+        );
     }
 
     #[test]

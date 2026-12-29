@@ -260,6 +260,16 @@ pub struct CompositorLayerSplit {
     pub overlay_interactive: bool,
 }
 
+impl CompositorLayer {
+    /// Stable index for per-layer storage, in declaration order.
+    pub fn index(self) -> usize {
+        match self {
+            Self::Base => 0,
+            Self::Overlay => 1,
+        }
+    }
+}
+
 impl CompositorLayerSplit {
     /// An enabled split with an input-transparent overlay.
     pub const OVERLAY: Self = Self {

@@ -1953,10 +1953,10 @@ impl Dispatch<MeniscusMaterialManagerV1, ()> for WaylandClientStatePtr {
         let window = match event {
             MaterialEvent::CursorLight { .. } => {
                 let state = client.borrow();
-                state
-                    .keyboard_focused_window
-                    .clone()
-                    .or_else(|| state.mouse_focused_window.clone())
+                preferred_cursor_light_window(
+                    &state.mouse_focused_window,
+                    &state.keyboard_focused_window,
+                )
             }
             MaterialEvent::SurfaceLocalCursorLight { ref surface, .. }
             | MaterialEvent::CursorLightLeave { ref surface } => {
@@ -2469,6 +2469,15 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
             _ => {}
         }
     }
+}
+
+/// The window a cursor-light event belongs to: the window under the
+/// pointer, falling back to the keyboard-focused window.
+fn preferred_cursor_light_window<T: Clone>(
+    mouse_focused: &Option<T>,
+    keyboard_focused: &Option<T>,
+) -> Option<T> {
+    mouse_focused.clone().or_else(|| keyboard_focused.clone())
 }
 
 fn utf8_byte_range_to_utf16_range(
@@ -3328,6 +3337,23 @@ mod tests {
     use std::{cell::Cell, fs::OpenOptions, io::Write as _};
 
     use super::*;
+
+    #[test]
+    fn cursor_light_prefers_mouse_focus_over_keyboard_focus() {
+        assert_eq!(
+            preferred_cursor_light_window(&Some("mouse"), &Some("keyboard")),
+            Some("mouse")
+        );
+        assert_eq!(
+            preferred_cursor_light_window(&None, &Some("keyboard")),
+            Some("keyboard")
+        );
+        assert_eq!(
+            preferred_cursor_light_window(&Some("mouse"), &None),
+            Some("mouse")
+        );
+        assert_eq!(preferred_cursor_light_window::<&str>(&None, &None), None);
+    }
 
     #[test]
     fn ascii_ranges_map_one_to_one() {
