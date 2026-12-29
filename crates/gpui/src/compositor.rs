@@ -357,7 +357,10 @@ impl Element for CompositorLayerElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        self.child.prepaint_at(bounds.origin, window, cx);
+        // Child shares this element's LayoutId, so prepaint uses its
+        // layout bounds directly; prepaint_at would double-apply origin.
+        let _ = bounds;
+        self.child.prepaint(window, cx);
     }
 
     fn paint(
@@ -622,6 +625,35 @@ mod tests {
             .update(cx, |_, window, _| {
                 assert_eq!(window.painted_quads().len(), 1);
                 assert_eq!(window.painted_overlay_quads().len(), 1);
+            })
+            .unwrap();
+    }
+
+    struct OffsetLayerView;
+
+    impl Render for OffsetLayerView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .child(div().w(px(20.)).h(px(20.)))
+                .child(compositor_layer(
+                    CompositorLayer::Overlay,
+                    div().w(px(10.)).h(px(10.)).bg(crate::blue()),
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn test_compositor_layer_origin_not_doubled(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| OffsetLayerView);
+        window
+            .update(cx, |_, window, _| {
+                let quads = window.painted_overlay_quads();
+                assert_eq!(quads.len(), 1);
+                // Test window content origin is (20, 0); child sits at
+                // origin + spacer width, not doubled by prepaint_at.
+                assert_eq!(quads[0].bounds.origin.x, crate::ScaledPixels(40.));
+                assert_eq!(quads[0].bounds.origin.y, crate::ScaledPixels(0.));
             })
             .unwrap();
     }

@@ -468,7 +468,7 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
             let distance = length((uv - vec2<f32>(x.color.h, y.color.h)) / radii);
             let falloff = saturate(1.0 - distance);
             let strength = falloff * falloff;
-            color.a *= strength + dither_offset(position) * (1.0 / 255.0);
+            color.a *= saturate(strength + dither_offset(position) * (1.0 / 255.0));
         }
         case 1u: {
             // -90 degrees to match the CSS gradient angle.

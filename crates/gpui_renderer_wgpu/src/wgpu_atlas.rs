@@ -172,10 +172,10 @@ impl DmabufImporter for WgpuDmabufImporter {
 
         let format = match image.format {
             gpui::DmabufFormat::Xrgb8888 | gpui::DmabufFormat::Argb8888 => {
-                wgpu::TextureFormat::Rgba8Unorm
+                wgpu::TextureFormat::Bgra8Unorm
             }
             gpui::DmabufFormat::Xbgr8888 | gpui::DmabufFormat::Abgr8888 => {
-                wgpu::TextureFormat::Bgra8Unorm
+                wgpu::TextureFormat::Rgba8Unorm
             }
         };
 
@@ -274,10 +274,10 @@ impl DmabufTextureStore {
 fn dmabuf_format_to_wgpu(format: gpui::DmabufFormat) -> wgpu::TextureFormat {
     match format {
         gpui::DmabufFormat::Xrgb8888 | gpui::DmabufFormat::Argb8888 => {
-            wgpu::TextureFormat::Rgba8Unorm
+            wgpu::TextureFormat::Bgra8Unorm
         }
         gpui::DmabufFormat::Xbgr8888 | gpui::DmabufFormat::Abgr8888 => {
-            wgpu::TextureFormat::Bgra8Unorm
+            wgpu::TextureFormat::Rgba8Unorm
         }
     }
 }
@@ -1405,7 +1405,7 @@ mod tests {
         atlas.set_dmabuf_importer(Arc::new(FakeDmabufImporter));
         let id = ImageId(42);
         let first = atlas.insert_dmabuf(id, &test_dmabuf_image())?;
-        assert_eq!(first.format, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(first.format, wgpu::TextureFormat::Bgra8Unorm);
         assert_eq!(
             first.size,
             Size {
