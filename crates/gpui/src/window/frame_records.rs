@@ -13,14 +13,15 @@ use super::{
     TooltipRequest,
     tab_stop::{TabStopMap, TabStopOperation},
 };
-#[cfg(any(test, feature = "test-support"))]
-use crate::{Bounds, Pixels};
 use crate::{
-    MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
+    Bounds as UiBounds, Hsla, MonochromeSprite, NativeViewId, Pixels as UiPixels, Scene,
+    SharedString, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
     scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
 };
+#[cfg(any(test, feature = "test-support"))]
+use crate::{Bounds, Pixels};
 use gpui_util::collections::{FxBuildHasher, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
 
@@ -150,6 +151,20 @@ pub(crate) struct FrameRecordsCheckpoint {
     touched_states_in_tx: usize,
 }
 
+/// Text run metadata recorded during paint when UI snapshot capture is enabled.
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedTextRun {
+    pub(crate) text: String,
+    pub(crate) bounds: UiBounds<UiPixels>,
+    pub(crate) content_mask: UiBounds<UiPixels>,
+    pub(crate) font_size: f32,
+    pub(crate) color: Hsla,
+    pub(crate) truncated: bool,
+    /// The AccessKit node id of the element being prepainted when this run was
+    /// recorded, if any. Used to map text runs back to semantic nodes.
+    pub(crate) owner_a11y_id: Option<u64>,
+}
+
 /// Cap on pooled non-root [`FrameRecord`]s retained for buffer capacity reuse across frames.
 const MAX_RECORD_POOL: usize = 2048;
 
@@ -184,6 +199,10 @@ pub(crate) struct FrameRecords {
     outer_groups: SparseMap<SmallVec<[OuterGroupBinding; 1]>>,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds: SparseMap<Vec<(String, Bounds<Pixels>)>>,
+    ui_text_runs: SparseMap<Vec<RecordedTextRun>>,
+    /// Hitbox id -> owning AccessKit node id, recorded while UI snapshot
+    /// capture is enabled. Sparse so windows without hitboxes pay nothing.
+    ui_hitbox_owners: SparseMap<Vec<(HitboxId, u64)>>,
 }
 
 impl Default for FrameRecords {
@@ -216,11 +235,18 @@ impl Default for FrameRecords {
             outer_groups: SparseMap::with_hasher(FxBuildHasher),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: SparseMap::with_hasher(FxBuildHasher),
+            ui_text_runs: SparseMap::with_hasher(FxBuildHasher),
+            ui_hitbox_owners: SparseMap::with_hasher(FxBuildHasher),
         }
     }
 }
 
 impl FrameRecords {
+    pub(crate) fn clear_ui_trace(&mut self) {
+        self.ui_text_runs.clear();
+        self.ui_hitbox_owners.clear();
+    }
+
     pub(crate) fn root(&self) -> FrameRecordId {
         self.root
     }
@@ -512,6 +538,12 @@ impl FrameRecords {
         if !self.debug_bounds.is_empty() {
             self.debug_bounds.remove(id);
         }
+        if !self.ui_text_runs.is_empty() {
+            self.ui_text_runs.remove(id);
+        }
+        if !self.ui_hitbox_owners.is_empty() {
+            self.ui_hitbox_owners.remove(id);
+        }
     }
 
     fn clear_record_paint_output(&mut self, id: FrameRecordId, freed: &mut FreedRecords) {
@@ -779,6 +811,17 @@ impl FrameRecords {
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) fn push_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
         Self::sparse_entry(&mut self.debug_bounds, self.current).push((selector, bounds));
+    }
+
+    pub(crate) fn push_ui_text_run(&mut self, run: RecordedTextRun) {
+        Self::sparse_entry(&mut self.ui_text_runs, self.current).push(run);
+    }
+
+    /// Records that `hitbox_id` was inserted while the AccessKit node
+    /// `owner_a11y_id` was on top of the a11y prepaint stack.
+    pub(crate) fn push_ui_hitbox_owner(&mut self, hitbox_id: HitboxId, owner_a11y_id: u64) {
+        Self::sparse_entry(&mut self.ui_hitbox_owners, self.current)
+            .push((hitbox_id, owner_a11y_id));
     }
 
     pub(crate) fn push_layer(&mut self) {
@@ -1277,6 +1320,30 @@ impl FrameRecords {
             self.walk_paint_sparse(self.root, &self.debug_bounds, &mut |entries| {
                 for (selector, bounds) in entries {
                     out.insert(selector.clone(), *bounds);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn collect_ui_text_runs(&self, out: &mut Vec<RecordedTextRun>) {
+        out.clear();
+        if !self.ui_text_runs.is_empty() {
+            self.walk_paint_sparse(self.root, &self.ui_text_runs, &mut |entries| {
+                out.extend(entries.iter().cloned());
+            });
+        }
+    }
+
+    /// Collects every recorded hitbox owner into `out`, keyed by hitbox id.
+    pub(crate) fn collect_ui_hitbox_owners(
+        &self,
+        out: &mut gpui_util::collections::FxHashMap<HitboxId, u64>,
+    ) {
+        out.clear();
+        if !self.ui_hitbox_owners.is_empty() {
+            self.walk_paint_sparse(self.root, &self.ui_hitbox_owners, &mut |entries| {
+                for (hitbox_id, owner_id) in entries {
+                    out.insert(*hitbox_id, *owner_id);
                 }
             });
         }

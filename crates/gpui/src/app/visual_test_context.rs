@@ -346,6 +346,79 @@ impl VisualTestAppContext {
         self.platform.read_from_clipboard()
     }
 
+    /// Enables or disables UI snapshot capture for `window`.
+    pub fn set_ui_snapshot_enabled(&mut self, window: AnyWindowHandle, enabled: bool) {
+        self.update_window(window, |_, window, cx| {
+            window.set_ui_snapshot_enabled(enabled);
+            window.draw(cx).clear(cx);
+        })
+        .expect("failed to toggle UI snapshot capture");
+    }
+
+    /// Captures a structured UI snapshot of `window`.
+    /// Redraws first if dirty so the snapshot reflects current state.
+    pub fn ui_snapshot(
+        &mut self,
+        window: AnyWindowHandle,
+        options: crate::UiSnapshotOptions,
+    ) -> crate::UiSnapshot {
+        self.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.ui_snapshot(options)
+        })
+        .expect("failed to capture UI snapshot")
+    }
+
+    /// Captures a pretty-printed JSON UI snapshot of `window`.
+    pub fn ui_snapshot_json(
+        &mut self,
+        window: AnyWindowHandle,
+        options: crate::UiSnapshotOptions,
+    ) -> String {
+        self.ui_snapshot(window, options).to_json()
+    }
+
+    /// Simulates a primary mouse click at the center of `node_ref` in `snapshot`.
+    /// Returns `false` if `node_ref` has no recorded bounds in `snapshot`.
+    #[track_caller]
+    pub fn ui_click_ref(
+        &mut self,
+        window: AnyWindowHandle,
+        snapshot: &crate::UiSnapshot,
+        node_ref: &crate::UiNodeRef,
+    ) -> bool {
+        let Some((x, y)) = snapshot.target_center(node_ref) else {
+            return false;
+        };
+        self.simulate_click(
+            window,
+            crate::point(crate::px(x), crate::px(y)),
+            Modifiers::none(),
+        );
+        true
+    }
+
+    /// Moves the pointer to the center of `node_ref` in `snapshot`.
+    /// Returns `false` if `node_ref` has no recorded bounds in `snapshot`.
+    #[track_caller]
+    pub fn ui_hover_ref(
+        &mut self,
+        window: AnyWindowHandle,
+        snapshot: &crate::UiSnapshot,
+        node_ref: &crate::UiNodeRef,
+    ) -> bool {
+        let Some((x, y)) = snapshot.target_center(node_ref) else {
+            return false;
+        };
+        self.simulate_mouse_move(
+            window,
+            crate::point(crate::px(x), crate::px(y)),
+            None,
+            Modifiers::none(),
+        );
+        true
+    }
+
     /// Waits for a condition to become true, with a timeout.
     pub async fn wait_for<T: 'static>(
         &mut self,

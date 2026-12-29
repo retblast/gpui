@@ -605,6 +605,10 @@ struct TextLayoutInner {
 struct TextPlacement {
     bounds: Bounds<Pixels>,
     align: TextAlign,
+    /// AccessKit node id of the element being prepainted when this text was
+    /// placed. Text runs are recorded during paint, after the a11y stack has
+    /// been torn down, so the owner is captured here instead.
+    owner_a11y_id: Option<u64>,
 }
 
 /// What a text element's size depends on, and where its measurement is stored for
@@ -909,10 +913,43 @@ impl TextLayout {
         element_state.placement = Some(TextPlacement {
             bounds,
             align: window.text_style().text_align,
+            owner_a11y_id: window.a11y.current_node_id().map(|id| id.0),
         });
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
+        if window.is_ui_snapshot_enabled() {
+            let (bounds, font_size, color, truncated, owner_a11y_id) = {
+                let text_style = window.text_style();
+                let font_size = text_style.font_size.to_pixels(window.rem_size()).0;
+                let color = text_style.color;
+                let element_state = self.0.borrow();
+                if let Some(state) = element_state.as_ref() {
+                    if let Some(placement) = state.placement {
+                        let total_height: f32 = state
+                            .lines
+                            .iter()
+                            .map(|line| line.size(state.line_height).height.0)
+                            .sum();
+                        let truncated = total_height > placement.bounds.size.height.0 + 0.5;
+                        (
+                            Some(placement.bounds),
+                            font_size,
+                            color,
+                            truncated,
+                            placement.owner_a11y_id,
+                        )
+                    } else {
+                        (None, font_size, color, false, None)
+                    }
+                } else {
+                    (None, font_size, color, false, None)
+                }
+            };
+            if let Some(bounds) = bounds {
+                window.record_ui_text_run(text, bounds, font_size, color, truncated, owner_a11y_id);
+            }
+        }
         self.paint_lines(TextPaintPass::All, window, cx)
             .with_context(|| format!("failed to paint {text}"))
             .unwrap();
@@ -940,7 +977,11 @@ impl TextLayout {
         let element_state = element_state
             .as_ref()
             .context("measurement has not been performed")?;
-        let TextPlacement { bounds, align } = element_state
+        let TextPlacement {
+            bounds,
+            align,
+            owner_a11y_id: _,
+        } = element_state
             .placement
             .context("prepaint has not been performed")?;
 
@@ -966,7 +1007,11 @@ impl TextLayout {
         let element_state = element_state
             .as_ref()
             .expect("measurement has not been performed");
-        let TextPlacement { bounds, align } = element_state
+        let TextPlacement {
+            bounds,
+            align,
+            owner_a11y_id: _,
+        } = element_state
             .placement
             .expect("prepaint has not been performed");
 
@@ -1000,7 +1045,11 @@ impl TextLayout {
         let element_state = element_state
             .as_ref()
             .expect("measurement has not been performed");
-        let TextPlacement { bounds, align } = element_state
+        let TextPlacement {
+            bounds,
+            align,
+            owner_a11y_id: _,
+        } = element_state
             .placement
             .expect("prepaint has not been performed");
         let line_height = element_state.line_height;

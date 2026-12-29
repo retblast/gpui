@@ -87,6 +87,8 @@ mod prompts;
 mod replay;
 mod style;
 mod tab_stop;
+mod ui_snapshot;
+mod ui_snapshot_ipc;
 
 pub use a11y::A11ySubtreeBuilder;
 use focus::AnyWindowFocusListener;
@@ -102,6 +104,12 @@ use native_view::NativeViewState;
 #[cfg(debug_assertions)]
 pub use style::DebugBelow;
 use tab_stop::TabStopMap;
+pub use ui_snapshot::{
+    UiColor, UiFrameMeta, UiHitboxInfo, UiImageInfo, UiNativeViewInfo, UiNodeChange, UiNodeRef,
+    UiNodeSummary, UiQuadInfo, UiRect, UiSemanticNode, UiShadowInfo, UiSnapshot, UiSnapshotDiff,
+    UiSnapshotMode, UiSnapshotOptions, UiTextRunInfo, UiUnderlineInfo, UiVisualSummary,
+};
+pub use ui_snapshot_ipc::{UiSnapshotIpcHandle, UiSnapshotIpcRequest, UiSnapshotIpcResponse};
 
 use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
@@ -879,6 +887,10 @@ pub(crate) struct Frame {
     painted_images: Vec<ImageTileKey>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
+    pub(crate) ui_text_runs: Vec<frame_records::RecordedTextRun>,
+    /// Hitbox id -> owning AccessKit node id, collected from frame records when
+    /// UI snapshot capture is enabled.
+    pub(crate) ui_hitbox_owners: FxHashMap<HitboxId, u64>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1057,6 +1069,10 @@ impl Frame {
         self.records.push_debug_bounds(selector, bounds);
     }
 
+    pub(crate) fn record_ui_text_run(&mut self, run: frame_records::RecordedTextRun) {
+        self.records.push_ui_text_run(run);
+    }
+
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
             focus: None,
@@ -1075,6 +1091,8 @@ impl Frame {
 
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: FxHashMap::default(),
+            ui_text_runs: Vec::new(),
+            ui_hitbox_owners: FxHashMap::default(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -2621,11 +2639,20 @@ impl Window {
             inspector: None,
             #[cfg(feature = "profiler")]
             debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
-            a11y: A11y::new(
-                a11y_active_flag,
-                accessibility_force_disabled,
-                initial_window_title,
-            ),
+            a11y: {
+                let mut a11y = A11y::new(
+                    a11y_active_flag,
+                    accessibility_force_disabled,
+                    initial_window_title,
+                );
+                if matches!(
+                    std::env::var("GPUI_UI_SNAPSHOT").as_deref(),
+                    Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES")
+                ) {
+                    a11y.set_snapshot_active(true);
+                }
+                a11y
+            },
         })
     }
 
@@ -4279,6 +4306,16 @@ impl Window {
         self.rendered_frame
             .records
             .collect_debug_bounds(&mut self.rendered_frame.debug_bounds);
+        if self.is_ui_snapshot_enabled() || !self.rendered_frame.ui_text_runs.is_empty() {
+            self.rendered_frame
+                .records
+                .collect_ui_text_runs(&mut self.rendered_frame.ui_text_runs);
+        }
+        if self.is_ui_snapshot_enabled() || !self.rendered_frame.ui_hitbox_owners.is_empty() {
+            self.rendered_frame
+                .records
+                .collect_ui_hitbox_owners(&mut self.rendered_frame.ui_hitbox_owners);
+        }
 
         // Prepaint predicts native-view blocking for hover while painting;
         // after scene finish, the kept scene copy decides event delivery.
@@ -4610,7 +4647,8 @@ impl Window {
         self.a11y.sync_active_flag();
         let a11y_active_end_of_frame = self.a11y.is_active();
 
-        let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
+        let should_send_a11y_update =
+            a11y_active_start_of_frame && a11y_active_end_of_frame && self.a11y.is_os_active();
 
         if a11y_active_start_of_frame {
             // Harvest frame metadata for the debug dump while the live window
@@ -6540,6 +6578,13 @@ impl Window {
             .current()
             .hitboxes
             .push(hitbox.clone());
+        if self.is_ui_snapshot_enabled() {
+            if let Some(owner) = self.a11y.current_node_id() {
+                self.rendered_frame
+                    .records
+                    .push_ui_hitbox_owner(id, owner.0);
+            }
+        }
         hitbox
     }
 
@@ -8313,6 +8358,231 @@ impl Window {
         self.a11y.debug_tree_json()
     }
 
+    /// Enables or disables UI snapshot capture for this window.
+    ///
+    /// When enabled, GPUI builds the accessibility tree on every frame even if
+    /// no OS screen reader is attached, without sending platform accessibility
+    /// updates unless an OS screen reader is active. Can also be enabled at
+    /// startup with `GPUI_UI_SNAPSHOT=1`.
+    pub fn set_ui_snapshot_enabled(&mut self, enabled: bool) {
+        if self.a11y.is_snapshot_active() != enabled {
+            self.a11y.set_snapshot_active(enabled);
+            if !enabled {
+                self.rendered_frame.ui_text_runs.clear();
+                self.rendered_frame.ui_hitbox_owners.clear();
+                self.rendered_frame.records.clear_ui_trace();
+            }
+            self.refresh();
+        }
+    }
+
+    /// Returns whether UI snapshot capture is enabled for this window.
+    pub fn is_ui_snapshot_enabled(&self) -> bool {
+        self.a11y.is_snapshot_active()
+    }
+
+    /// Starts an opt-in Unix domain socket server for live UI snapshot
+    /// inspection and interaction. All requests are executed on the foreground
+    /// executor. Dropping the returned handle stops the server and removes the
+    /// socket file.
+    pub fn start_ui_snapshot_socket(
+        &mut self,
+        path: impl Into<std::path::PathBuf>,
+        cx: &mut App,
+    ) -> std::io::Result<UiSnapshotIpcHandle> {
+        ui_snapshot_ipc::start_ui_snapshot_socket(path.into(), self.handle, cx)
+    }
+
+    /// Records a painted text run for UI snapshot capture when enabled.
+    /// Does nothing and allocates nothing when UI snapshot capture is disabled.
+    pub(crate) fn record_ui_text_run(
+        &mut self,
+        text: &str,
+        bounds: Bounds<Pixels>,
+        font_size: f32,
+        color: Hsla,
+        truncated: bool,
+        owner_a11y_id: Option<u64>,
+    ) {
+        if !self.is_ui_snapshot_enabled() || text.is_empty() {
+            return;
+        }
+        let content_mask = self.content_mask().bounds;
+        self.rendered_frame
+            .record_ui_text_run(frame_records::RecordedTextRun {
+                text: text.to_string(),
+                bounds,
+                content_mask,
+                font_size,
+                color,
+                truncated,
+                owner_a11y_id,
+            });
+    }
+
+    /// Captures a structured snapshot of the window's last rendered UI frame.
+    pub fn ui_snapshot(&self, options: UiSnapshotOptions) -> UiSnapshot {
+        let mut next_ref = 1usize;
+        let (mut semantic_nodes, focused_ref, active_descendant_ref, frame_number) =
+            self.a11y.snapshot_semantic_data(&mut next_ref);
+        let node_count = semantic_nodes.len();
+
+        // Map semantic accesskit ids to node refs so hitboxes and text runs
+        // can be linked back to their owning semantic node. Each id is parsed
+        // once here and keyed by its numeric value.
+        let mut semantic_by_accesskit_id: FxHashMap<u64, UiNodeRef> = FxHashMap::default();
+        for node in &mut semantic_nodes {
+            let Some(node_id) = a11y::A11y::parse_node_id(&node.accesskit_id) else {
+                continue;
+            };
+            let focus_id = self.a11y.focus_id_for_node(node_id);
+            node.is_tab_stop = focus_id
+                .map(|focus_id| self.rendered_frame.tab_stops.contains_focus_id(focus_id))
+                .unwrap_or(false);
+            // The window root (AccessKit id 0) is a container, not a content
+            // owner. Content that maps only to the root is treated as missing a
+            // semantic owner instead of being attributed to the window.
+            if node_id.0 != 0 {
+                semantic_by_accesskit_id.insert(node_id.0, node.node_ref.clone());
+            }
+        }
+
+        let (hitboxes, text_runs, missing_semantic_count) = match options.mode {
+            UiSnapshotMode::Semantic => (Vec::new(), Vec::new(), 0),
+            UiSnapshotMode::Layout | UiSnapshotMode::Full => {
+                let ui_hitbox_owners = &self.rendered_frame.ui_hitbox_owners;
+                let mut hitboxes = Vec::new();
+                let mut collected_hitboxes = Vec::new();
+                self.rendered_frame.records.hitboxes_rev(|hitbox| {
+                    collected_hitboxes.push(hitbox);
+                    std::ops::ControlFlow::Continue(())
+                });
+                collected_hitboxes.reverse();
+                for ix in 0..collected_hitboxes.len() {
+                    let hitbox = &collected_hitboxes[ix];
+                    let bounds = UiRect::from_bounds(hitbox.bounds);
+                    let content_mask = UiRect::from_bounds(hitbox.content_mask.bounds);
+                    let is_visible = bounds.is_visible_in(&content_mask);
+                    if !options.include_hidden && !is_visible {
+                        continue;
+                    }
+                    let is_clipped = bounds.is_clipped_by(&content_mask);
+                    let node_ref = UiNodeRef::new(next_ref);
+                    next_ref += 1;
+                    let owner_a11y_id = ui_hitbox_owners.get(&hitbox.id).copied();
+                    let owner_ref =
+                        owner_a11y_id.and_then(|id| semantic_by_accesskit_id.get(&id).cloned());
+                    let is_tab_stop = owner_a11y_id
+                        .map(|id| accesskit::NodeId(id))
+                        .and_then(|id| self.a11y.focus_id_for_node(id))
+                        .map(|focus_id| self.rendered_frame.tab_stops.contains_focus_id(focus_id))
+                        .unwrap_or(false);
+                    // A hitbox is occluded when a later hitbox in paint order
+                    // blocks the mouse at this hitbox's center.
+                    let center = Point {
+                        x: Pixels(hitbox.bounds.origin.x.0 + hitbox.bounds.size.width.0 / 2.0),
+                        y: Pixels(hitbox.bounds.origin.y.0 + hitbox.bounds.size.height.0 / 2.0),
+                    };
+                    let is_occluded = collected_hitboxes[ix + 1..].iter().any(|later| {
+                        (later.behavior == HitboxBehavior::BlockMouse
+                            || later.behavior == HitboxBehavior::BlockMouseExceptScroll)
+                            && later.bounds.contains(&center)
+                            && later.content_mask.bounds.contains(&center)
+                    });
+                    hitboxes.push(UiHitboxInfo {
+                        node_ref,
+                        hitbox_id: hitbox.id.as_u64(),
+                        bounds,
+                        content_mask,
+                        is_clipped,
+                        is_visible,
+                        behavior: format!("{:?}", hitbox.behavior),
+                        is_tab_stop,
+                        owner_ref,
+                        is_occluded,
+                    });
+                }
+
+                let mut text_runs = Vec::with_capacity(self.rendered_frame.ui_text_runs.len());
+                for run in &self.rendered_frame.ui_text_runs {
+                    let bounds = UiRect::from_bounds(run.bounds);
+                    let content_mask = UiRect::from_bounds(run.content_mask);
+                    let is_visible = bounds.is_visible_in(&content_mask);
+                    if !options.include_hidden && !is_visible {
+                        continue;
+                    }
+                    let is_clipped = bounds.is_clipped_by(&content_mask);
+                    let node_ref = UiNodeRef::new(next_ref);
+                    next_ref += 1;
+                    let owner_ref = run
+                        .owner_a11y_id
+                        .and_then(|id| semantic_by_accesskit_id.get(&id).cloned());
+                    text_runs.push(UiTextRunInfo {
+                        node_ref,
+                        text: run.text.clone(),
+                        bounds,
+                        content_mask,
+                        is_clipped,
+                        font_size: run.font_size,
+                        color: UiColor::from_hsla(run.color),
+                        truncated: run.truncated,
+                        owner_ref,
+                    });
+                }
+
+                let missing_semantic_count = hitboxes
+                    .iter()
+                    .filter(|hitbox| hitbox.is_visible && hitbox.owner_ref.is_none())
+                    .count()
+                    + text_runs
+                        .iter()
+                        .filter(|run| {
+                            run.bounds.is_visible_in(&run.content_mask) && run.owner_ref.is_none()
+                        })
+                        .count();
+                (hitboxes, text_runs, missing_semantic_count)
+            }
+        };
+
+        let visuals = if matches!(options.mode, UiSnapshotMode::Full) {
+            Some(ui_snapshot::visual_summary_from_scene(
+                &self.rendered_frame.scene,
+                self.scale_factor,
+            ))
+        } else {
+            None
+        };
+
+        UiSnapshot {
+            mode: options.mode,
+            frame: UiFrameMeta {
+                frame_number,
+                window_title: {
+                    let title = self.platform_window.get_title();
+                    if title.is_empty() { None } else { Some(title) }
+                },
+                viewport_width: self.viewport_size.width.0,
+                viewport_height: self.viewport_size.height.0,
+                scale_factor: self.scale_factor,
+                focused_ref,
+                active_descendant_ref,
+                tab_stop_count: self.rendered_frame.tab_stops.tab_stop_count(),
+                node_count,
+                missing_semantic_count,
+            },
+            semantic_nodes,
+            hitboxes,
+            text_runs,
+            visuals,
+        }
+    }
+
+    /// Captures a structured snapshot of the window's last rendered UI frame
+    /// and serializes it as pretty-printed JSON.
+    pub fn ui_snapshot_json(&self, options: UiSnapshotOptions) -> String {
+        self.ui_snapshot(options).to_json()
+    }
+
     /// Register a listener for an accessibility action on a specific node.
     /// The listener will be called when a screen reader requests the given
     /// action on the node identified by `node_id`.
@@ -8329,7 +8599,11 @@ impl Window {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+    pub(crate) fn handle_a11y_action(
+        &mut self,
+        request: accesskit::ActionRequest,
+        cx: &mut App,
+    ) -> bool {
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
         if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {
@@ -8345,12 +8619,12 @@ impl Window {
                 .action_listeners
                 .insert(request.target_node, listeners);
             if matched {
-                return;
+                return true;
             }
         }
 
         // Fall back to built-in action handling.
-        match request.action {
+        let handled = match request.action {
             accesskit::Action::Click => {
                 if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
                     let center = bounds.center();
@@ -8369,6 +8643,9 @@ impl Window {
                     });
                     self.dispatch_event(mouse_down, cx);
                     self.dispatch_event(mouse_up, cx);
+                    true
+                } else {
+                    false
                 }
             }
             accesskit::Action::Focus => {
@@ -8376,10 +8653,14 @@ impl Window {
                     && let Some(handle) = cx.focus_handle_for_id(focus_id)
                 {
                     self.focus(&handle, cx);
+                    true
+                } else {
+                    false
                 }
             }
             accesskit::Action::Blur => {
                 self.blur(cx);
+                true
             }
             _ => {
                 log::debug!(
@@ -8387,8 +8668,10 @@ impl Window {
                     request.action,
                     request.target_node
                 );
+                false
             }
-        }
+        };
+        handled
     }
 
     /// Toggles the inspector mode on this window.

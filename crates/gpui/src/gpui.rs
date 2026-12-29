@@ -361,8 +361,11 @@ pub use window::{
     DispatchEventResult, DispatchPhase, ElementId, FallbackPromptRenderer, FocusOutEvent,
     Focusable, Hitbox, HitboxBehavior, ManagedView, NativeView, PaintQuad, PendingInputStatus,
     PendingInputTimeoutStatus, Prompt, PromptHandle, PromptResponse, RenderablePromptHandle,
-    TooltipId, Window, WindowControlArea, WindowHandle, WindowId, fallback_prompt_renderer, fill,
-    outline, quad,
+    TooltipId, UiColor, UiFrameMeta, UiHitboxInfo, UiImageInfo, UiNativeViewInfo, UiNodeChange,
+    UiNodeRef, UiNodeSummary, UiQuadInfo, UiRect, UiSemanticNode, UiShadowInfo, UiSnapshot,
+    UiSnapshotDiff, UiSnapshotIpcHandle, UiSnapshotIpcRequest, UiSnapshotIpcResponse,
+    UiSnapshotMode, UiSnapshotOptions, UiTextRunInfo, UiUnderlineInfo, UiVisualSummary, Window,
+    WindowControlArea, WindowHandle, WindowId, fallback_prompt_renderer, fill, outline, quad,
 };
 
 #[cfg(not(target_family = "wasm"))]
