@@ -897,6 +897,8 @@ pub(crate) struct Frame {
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     tab_stops: TabStopMap,
+    pub(crate) window_modifiers_changed_listeners:
+        Vec<Rc<dyn Fn(&ModifiersChangedEvent, &mut Window, &mut App)>>,
 }
 
 #[cfg(test)]
@@ -1101,6 +1103,7 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+            window_modifiers_changed_listeners: Vec::new(),
         }
     }
 
@@ -4583,6 +4586,9 @@ impl Window {
     }
 
     fn draw_roots(&mut self, cx: &mut App) {
+        self.rendered_frame
+            .window_modifiers_changed_listeners
+            .clear();
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
 
@@ -6948,6 +6954,30 @@ impl Window {
             ));
     }
 
+    /// Register a modifiers changed event listener on the whole window for the
+    /// next frame. Unlike [`Window::on_modifiers_changed`], which is attached
+    /// to the dispatch node active during paint and only reached through the
+    /// focus path, this listener is invoked on every
+    /// `PlatformInput::ModifiersChanged` regardless of focus, so hovered but
+    /// non-focusable controls can observe modifier changes.
+    ///
+    /// This method should only be called as part of the paint phase of element
+    /// drawing. The listener is cleared at the start of the next frame.
+    pub fn on_window_modifiers_changed(
+        &mut self,
+        listener: impl Fn(&ModifiersChangedEvent, &mut Window, &mut App) + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        self.rendered_frame
+            .window_modifiers_changed_listeners
+            .push(Rc::new(
+                move |event: &ModifiersChangedEvent, window: &mut Window, cx: &mut App| {
+                    listener(event, window, cx)
+                },
+            ));
+    }
+
     fn reset_cursor_style(&self, cx: &mut App) {
         if self.is_window_hovered() {
             // A drag can start before the next paint records its cursor in the frame.
@@ -7153,6 +7183,20 @@ impl Window {
             | PlatformInput::KeyDown(_)
             | PlatformInput::KeyUp(_) => event,
         };
+
+        if let PlatformInput::ModifiersChanged(modifiers_changed) = &event {
+            // Clone so listeners may safely touch window state while dispatching.
+            for listener in self
+                .rendered_frame
+                .window_modifiers_changed_listeners
+                .clone()
+            {
+                listener(modifiers_changed, self, cx);
+                if !cx.is_propagating() {
+                    break;
+                }
+            }
+        }
 
         self.pending_modifier.saw_other_input |= match &event {
             PlatformInput::MouseMove(event) => event.pressed_button.is_some(),
@@ -9048,6 +9092,9 @@ impl Window {
         self.rendered_frame.focus = None;
 
         let prev_root = self.rendered_frame.records.begin_frame();
+        self.rendered_frame
+            .window_modifiers_changed_listeners
+            .clear();
         self.rendered_frame.active_deferred_draws.clear();
         self.freed_records.clear();
         self.rendered_frame.dispatch_tree.deactivate();
@@ -12023,6 +12070,48 @@ mod tests {
                 },
             )
         }
+    }
+
+    #[gpui::test]
+    fn window_modifiers_changed_listener_fires_without_focus(cx: &mut TestAppContext) {
+        struct WindowModifiersListener {
+            seen: Rc<RefCell<Vec<crate::Modifiers>>>,
+        }
+
+        impl Render for WindowModifiersListener {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let seen = self.seen.clone();
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        window.on_window_modifiers_changed(move |event, _, _| {
+                            seen.borrow_mut().push(event.modifiers);
+                        });
+                    },
+                )
+            }
+        }
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_for_view = seen.clone();
+        let (_view, window_cx) = cx.add_window_view(move |_, _| WindowModifiersListener {
+            seen: seen_for_view,
+        });
+        window_cx.run_until_parked();
+
+        // No focus handle is focused, so the focus-path dispatch in
+        // `dispatch_modifiers_changed_event` reaches no listener.
+        window_cx.simulate_modifiers_change(crate::Modifiers::alt());
+        window_cx.simulate_modifiers_change(crate::Modifiers::none());
+
+        assert_eq!(
+            *seen.borrow(),
+            vec![crate::Modifiers::alt(), crate::Modifiers::none()]
+        );
     }
 
     #[gpui::test]
