@@ -343,6 +343,15 @@
       <arg name="y" type="fixed"/>
     </event>
 
+    <event name="cursor_light_leave" since="5">
+      <description summary="cursor light has left the surface">
+        Sent when the pointer leaves the surface, on focus loss, or on
+        session lock. The client should return the light to its rest
+        aim. Also clears the compositor-side light anchor.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </event>
+
     <event name="region_backdrop_tone" since="7">
       <description summary="coarse backdrop tone sampled behind a managed region">
         Optional version 7 event reporting coarse backdrop tone for a managed region.
@@ -355,15 +364,6 @@
       <arg name="spread" type="uint"/>
       <arg name="hue" type="uint"/>
       <arg name="chroma" type="uint"/>
-    </event>
-
-    <event name="cursor_light_leave" since="5">
-      <description summary="cursor light has left the surface">
-        Sent when the pointer leaves the surface, on focus loss, or on
-        session lock. The client should return the light to its rest
-        aim. Also clears the compositor-side light anchor.
-      </description>
-      <arg name="surface" type="object" interface="wl_surface"/>
     </event>
   </interface>
 </protocol>

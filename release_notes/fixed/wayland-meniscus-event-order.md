@@ -1,0 +1,1 @@
+gpui_platform_linux: Fix `meniscus-v1.xml` event order so `cursor_light_leave` is wire opcode 2 and `region_backdrop_tone` is opcode 3, matching rcomp and the canonical meniscus protocol. A `cursor_light_leave` event previously decoded as `region_backdrop_tone`, which made libwayland reject the message and terminate the client when the pointer left the window.
