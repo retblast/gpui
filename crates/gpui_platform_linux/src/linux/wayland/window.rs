@@ -38,8 +38,8 @@ use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, CompositorLayer, CompositorLayerSplit, CompositorRegion,
-    CompositorRegionBatch, Corners, CursorLightSpace, Decorations, DevicePixels,
+    AnyWindowHandle, BackdropTone, Bounds, Capslock, CompositorLayer, CompositorLayerSplit,
+    CompositorRegion, CompositorRegionBatch, Corners, CursorLightSpace, Decorations, DevicePixels,
     ExternalDragPayload, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
     PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
     Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling,
@@ -75,6 +75,7 @@ pub(crate) struct Callbacks {
     appearance_changed: Option<Box<dyn FnMut()>>,
     button_layout_changed: Option<Box<dyn FnMut()>>,
     cursor_light_change: Option<Box<dyn FnMut(Option<Point<Pixels>>, CursorLightSpace)>>,
+    backdrop_tone: Option<Box<dyn FnMut(BackdropTone)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -143,6 +144,7 @@ pub(super) struct WaylandWindowState {
     last_compositor_batch: [Option<CompositorRegionBatch>; 2],
     cursor_light: Option<Point<Pixels>>,
     cursor_light_space: Option<CursorLightSpace>,
+    backdrop_tones: FxHashMap<u32, BackdropTone>,
     buffer_scale: i32,
     title: String,
     app_id: Option<String>,
@@ -712,6 +714,7 @@ impl WaylandWindowState {
             last_compositor_batch: [None, None],
             cursor_light: None,
             cursor_light_space: None,
+            backdrop_tones: FxHashMap::default(),
             buffer_scale: 1,
             title: title.to_string(),
             app_id: options.app_id,
@@ -1626,6 +1629,22 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    pub(crate) fn set_backdrop_tone(&self, tone: BackdropTone) {
+        let tone = tone.clamped();
+        if self.state.borrow().backdrop_tones.get(&tone.region_id) == Some(&tone) {
+            return;
+        }
+        self.state
+            .borrow_mut()
+            .backdrop_tones
+            .insert(tone.region_id, tone);
+        let callback = self.callbacks.borrow_mut().backdrop_tone.take();
+        if let Some(mut fun) = callback {
+            fun(tone);
+            self.callbacks.borrow_mut().backdrop_tone = Some(fun);
+        }
+    }
+
     fn update_ime_enabled(&self) {
         let mut state = self.state.borrow_mut();
         if !state.active {
@@ -2529,6 +2548,14 @@ impl PlatformWindow for WaylandWindow {
         callback: Box<dyn FnMut(Option<Point<Pixels>>, CursorLightSpace)>,
     ) {
         self.0.callbacks.borrow_mut().cursor_light_change = Some(callback);
+    }
+
+    fn backdrop_tone(&self, region_id: u32) -> Option<BackdropTone> {
+        self.borrow().backdrop_tones.get(&region_id).copied()
+    }
+
+    fn on_backdrop_tone(&self, callback: Box<dyn FnMut(BackdropTone)>) {
+        self.0.callbacks.borrow_mut().backdrop_tone = Some(callback);
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {

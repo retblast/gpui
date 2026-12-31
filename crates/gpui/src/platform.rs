@@ -1360,6 +1360,36 @@ pub enum CursorLightSpace {
     SurfaceLocal,
 }
 
+/// Coarse backdrop tone sampled behind a managed region (meniscus v7
+/// `region_backdrop_tone` event). `luma`, `spread`, and `chroma` are
+/// quantized to `0..=1000`; `hue` is in degrees `0..=359` (0 when
+/// `chroma == 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackdropTone {
+    /// Stable managed region identifier.
+    pub region_id: u32,
+    /// Quantized mean relative luminance (`0..=1000`).
+    pub luma: u16,
+    /// Quantized luminance spread (`0..=1000`).
+    pub spread: u16,
+    /// Mean hue in degrees (`0..=359`, ignored when `chroma == 0`).
+    pub hue: u16,
+    /// Quantized mean chroma (`0..=1000`; `0` means achromatic).
+    pub chroma: u16,
+}
+
+impl BackdropTone {
+    /// Clamps `luma`, `spread`, and `chroma` to `0..=1000` and `hue` to
+    /// `0..=359`.
+    pub fn clamped(mut self) -> Self {
+        self.luma = self.luma.min(1000);
+        self.spread = self.spread.min(1000);
+        self.chroma = self.chroma.min(1000);
+        self.hue = self.hue.min(359);
+        self
+    }
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     // region: Shared
@@ -1470,6 +1500,16 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         _callback: Box<dyn FnMut(Option<Point<Pixels>>, CursorLightSpace)>,
     ) {
     }
+
+    /// Returns the coarse backdrop tone for a managed region, when the
+    /// platform supplies one.
+    fn backdrop_tone(&self, _region_id: u32) -> Option<BackdropTone> {
+        None
+    }
+
+    /// Registers the callback invoked when a managed region's backdrop
+    /// tone changes.
+    fn on_backdrop_tone(&self, _callback: Box<dyn FnMut(BackdropTone)>) {}
 
     fn get_title(&self) -> String {
         String::new()

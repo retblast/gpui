@@ -389,7 +389,8 @@ impl From<CompositorLayerElement> for AnyElement {
 mod tests {
     use super::*;
     use crate::{
-        Context, CursorLightSpace, Render, TestAppContext, div, point, prelude::*, px, size,
+        BackdropTone, Context, CursorLightSpace, Render, TestAppContext, div, point, prelude::*,
+        px, size,
     };
 
     #[test]
@@ -697,5 +698,70 @@ mod tests {
                 assert_eq!(window.cursor_light_space(), None);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn test_backdrop_tone_stores_clamps_and_notifies(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let platform = cx.test_window(window.into());
+
+        let notifications = std::rc::Rc::new(std::cell::Cell::new(0));
+        let notifications_in_callback = notifications.clone();
+        let _subscription = window
+            .update(cx, |_, window, _| {
+                window.observe_backdrop_tone(move |_, _| {
+                    notifications_in_callback.set(notifications_in_callback.get() + 1);
+                })
+            })
+            .unwrap();
+
+        // Out-of-range values are clamped by the test platform.
+        platform.simulate_backdrop_tone(BackdropTone {
+            region_id: 7,
+            luma: 2000,
+            spread: 1500,
+            hue: 400,
+            chroma: 1200,
+        });
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(
+                    window.backdrop_tone(7),
+                    Some(BackdropTone {
+                        region_id: 7,
+                        luma: 1000,
+                        spread: 1000,
+                        hue: 359,
+                        chroma: 1000,
+                    })
+                );
+                assert_eq!(window.backdrop_tone(8), None);
+            })
+            .unwrap();
+        assert_eq!(notifications.get(), 1);
+
+        // A distinct tone for another region is stored and notified.
+        platform.simulate_backdrop_tone(BackdropTone {
+            region_id: 8,
+            luma: 42,
+            spread: 17,
+            hue: 90,
+            chroma: 0,
+        });
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(
+                    window.backdrop_tone(8),
+                    Some(BackdropTone {
+                        region_id: 8,
+                        luma: 42,
+                        spread: 17,
+                        hue: 90,
+                        chroma: 0,
+                    })
+                );
+            })
+            .unwrap();
+        assert_eq!(notifications.get(), 2);
     }
 }

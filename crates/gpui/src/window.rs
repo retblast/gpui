@@ -65,6 +65,7 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     cmp,
+    collections::HashMap,
     fmt::{Debug, Display},
     hash::{Hash, Hasher},
     marker::PhantomData,
@@ -1383,6 +1384,8 @@ pub struct Window {
     cursor_light: Option<Point<Pixels>>,
     cursor_light_space: Option<gpui::CursorLightSpace>,
     pub(crate) cursor_light_observers: SingleSubscriberSet<AnyObserver>,
+    backdrop_tones: HashMap<u32, gpui::BackdropTone>,
+    pub(crate) backdrop_tone_observers: SingleSubscriberSet<AnyObserver>,
     active: Rc<Cell<bool>>,
     visibility: WindowVisibility,
     pub(crate) visibility_observers:
@@ -2391,6 +2394,22 @@ impl Window {
                     .log_err();
             }
         }));
+        platform_window.on_backdrop_tone(Box::new({
+            let mut cx = cx.to_async();
+            move |tone| {
+                handle
+                    .update(&mut cx, |_, window, cx| {
+                        window.backdrop_tone_changed(tone, cx)
+                    })
+                    .with_context(|| {
+                        format!(
+                            "handling backdrop tone change for window {:?}",
+                            handle.window_id()
+                        )
+                    })
+                    .log_err();
+            }
+        }));
         platform_window.on_active_status_change(Box::new({
             let mut cx = cx.to_async();
             move |active| {
@@ -2604,6 +2623,8 @@ impl Window {
             cursor_light,
             cursor_light_space,
             cursor_light_observers: SingleSubscriberSet::new(),
+            backdrop_tones: HashMap::new(),
+            backdrop_tone_observers: SingleSubscriberSet::new(),
             active,
             visibility,
             visibility_observers: SingleSubscriberSet::new(),
@@ -3448,6 +3469,18 @@ impl Window {
         self.refresh();
     }
 
+    fn backdrop_tone_changed(&mut self, tone: gpui::BackdropTone, cx: &mut App) {
+        let tone = tone.clamped();
+        if self.backdrop_tones.get(&tone.region_id) == Some(&tone) {
+            return;
+        }
+        self.backdrop_tones.insert(tone.region_id, tone);
+        self.backdrop_tone_observers
+            .clone()
+            .retain(|callback| callback(self, cx));
+        self.refresh();
+    }
+
     /// Returns the appearance of the current window.
     pub fn appearance(&self) -> WindowAppearance {
         self.appearance
@@ -3710,6 +3743,24 @@ impl Window {
     /// `surface_local_cursor_light` event (surface-local logical pixels).
     pub fn cursor_light_space(&self) -> Option<gpui::CursorLightSpace> {
         self.cursor_light_space
+    }
+
+    /// Returns the coarse backdrop tone for a managed region, when the
+    /// platform supplies one.
+    pub fn backdrop_tone(&self, region_id: u32) -> Option<gpui::BackdropTone> {
+        self.backdrop_tones.get(&region_id).copied()
+    }
+
+    /// Registers a callback invoked when a managed region's backdrop tone changes.
+    pub fn observe_backdrop_tone(
+        &self,
+        mut callback: impl FnMut(&mut Window, &mut App) + 'static,
+    ) -> Subscription {
+        self.backdrop_tone_observers
+            .insert(Box::new(move |window, cx| {
+                callback(window, cx);
+                true
+            }))
     }
 
     /// Registers a callback invoked when the compositor cursor light changes.

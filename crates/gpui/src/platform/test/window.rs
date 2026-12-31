@@ -1,12 +1,12 @@
 #[cfg(any(target_os = "windows", test, feature = "test-support"))]
 use crate::WindowControlArea;
 use crate::{
-    AnyWindowHandle, Bounds, CursorLightSpace, Decorations, DevicePixels, DispatchEventResult,
-    DisplayId, DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform,
-    PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
-    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowInsets,
-    WindowParams, WindowVisibility,
+    AnyWindowHandle, BackdropTone, Bounds, CursorLightSpace, Decorations, DevicePixels,
+    DispatchEventResult, DisplayId, DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent,
+    NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, RequestFrameOptions,
+    Scene, Size, TextInputConfiguration, TextInputStateChange, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowInsets, WindowParams, WindowVisibility,
     platform::test::{TestDisplay, TestPlatform},
 };
 use gpui_util::ResultExt as _;
@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::{
     cell::Cell,
+    collections::HashMap,
     path::PathBuf,
     rc::{Rc, Weak},
 };
@@ -77,6 +78,8 @@ pub(crate) struct TestWindowState {
     cursor_light: Option<Point<Pixels>>,
     cursor_light_space: Option<CursorLightSpace>,
     cursor_light_callback: Option<Box<dyn FnMut(Option<Point<Pixels>>, CursorLightSpace)>>,
+    backdrop_tones: HashMap<u32, BackdropTone>,
+    backdrop_tone_callback: Option<Box<dyn FnMut(BackdropTone)>>,
 }
 
 #[derive(Clone)]
@@ -192,6 +195,8 @@ impl TestWindow {
             cursor_light: None,
             cursor_light_space: None,
             cursor_light_callback: None,
+            backdrop_tones: HashMap::new(),
+            backdrop_tone_callback: None,
         })))
     }
     pub fn simulate_close(&self) {
@@ -488,6 +493,20 @@ impl TestWindow {
             self.0.lock().cursor_light_callback = Some(callback);
         }
     }
+
+    /// Updates the backdrop tone for a region and notifies the registered callback.
+    pub fn simulate_backdrop_tone(&self, tone: BackdropTone) {
+        let tone = tone.clamped();
+        let callback = {
+            let mut state = self.0.lock();
+            state.backdrop_tones.insert(tone.region_id, tone);
+            state.backdrop_tone_callback.take()
+        };
+        if let Some(mut callback) = callback {
+            callback(tone);
+            self.0.lock().backdrop_tone_callback = Some(callback);
+        }
+    }
 }
 
 impl PlatformWindow for TestWindow {
@@ -745,6 +764,14 @@ impl PlatformWindow for TestWindow {
         callback: Box<dyn FnMut(Option<Point<Pixels>>, CursorLightSpace)>,
     ) {
         self.0.lock().cursor_light_callback = Some(callback);
+    }
+
+    fn backdrop_tone(&self, region_id: u32) -> Option<BackdropTone> {
+        self.0.lock().backdrop_tones.get(&region_id).copied()
+    }
+
+    fn on_backdrop_tone(&self, callback: Box<dyn FnMut(BackdropTone)>) {
+        self.0.lock().backdrop_tone_callback = Some(callback);
     }
 
     #[cfg(target_os = "macos")]

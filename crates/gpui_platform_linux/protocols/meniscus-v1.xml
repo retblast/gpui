@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  meniscus_material_manager_v1, version 6.
+  meniscus_material_manager_v1, version 7.
 
   Single source of truth for the Meniscus materials protocol. GPUI and
   rcomp generate bindings from this file. See materials-v5.md in this
@@ -16,9 +16,10 @@
        and intent events, surface-local cursor light. (No version 4.)
     6: add_managed_region_v6 with clip_rect and explicit z_order
        (preserving v5 add_managed_region wire compatibility).
+    7: region_backdrop_tone event.
 -->
 <protocol name="meniscus_v1">
-  <interface name="meniscus_material_manager_v1" version="6">
+  <interface name="meniscus_material_manager_v1" version="7">
     <description summary="optional backdrop material and region hints for a surface">
       Version 1 sets one surface-local material rectangle on a layer
       surface, xdg_popup or xdg_toplevel. Version 2 adds cursor_light
@@ -340,6 +341,20 @@
       <arg name="surface" type="object" interface="wl_surface"/>
       <arg name="x" type="fixed"/>
       <arg name="y" type="fixed"/>
+    </event>
+
+    <event name="region_backdrop_tone" since="7">
+      <description summary="coarse backdrop tone sampled behind a managed region">
+        Optional version 7 event reporting coarse backdrop tone for a managed region.
+        luma, spread, and chroma are quantized to 0..=1000. hue is in degrees 0..=359
+        (0 when chroma == 0).
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="region_id" type="uint"/>
+      <arg name="luma" type="uint"/>
+      <arg name="spread" type="uint"/>
+      <arg name="hue" type="uint"/>
+      <arg name="chroma" type="uint"/>
     </event>
 
     <event name="cursor_light_leave" since="5">

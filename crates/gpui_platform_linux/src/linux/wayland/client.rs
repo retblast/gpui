@@ -108,7 +108,7 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, CursorLightSpace, CursorStyle, DevicePixels,
+    AnyWindowHandle, BackdropTone, Bounds, Capslock, CursorLightSpace, CursorStyle, DevicePixels,
     ExternalDragPayload, FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
@@ -317,8 +317,8 @@ impl Globals {
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
             subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
-            // Accept v6 managed regions while keeping the v1-v4 fallback paths.
-            material_manager: globals.bind(&qh, 1..=6, ()).ok(),
+            // Accept v7 region_backdrop_tone while keeping the v1-v4 fallback paths.
+            material_manager: globals.bind(&qh, 1..=7, ()).ok(),
             kde_blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
@@ -1959,7 +1959,8 @@ impl Dispatch<MeniscusMaterialManagerV1, ()> for WaylandClientStatePtr {
                 )
             }
             MaterialEvent::SurfaceLocalCursorLight { ref surface, .. }
-            | MaterialEvent::CursorLightLeave { ref surface } => {
+            | MaterialEvent::CursorLightLeave { ref surface }
+            | MaterialEvent::RegionBackdropTone { ref surface, .. } => {
                 let surface = surface.id();
                 let mut state = client.borrow_mut();
                 get_window(&mut state, &surface)
@@ -1983,6 +1984,22 @@ impl Dispatch<MeniscusMaterialManagerV1, ()> for WaylandClientStatePtr {
             }
             MaterialEvent::CursorLightLeave { .. } => {
                 window.set_cursor_light(None, CursorLightSpace::Global)
+            }
+            MaterialEvent::RegionBackdropTone {
+                region_id,
+                luma,
+                spread,
+                hue,
+                chroma,
+                ..
+            } => {
+                window.set_backdrop_tone(BackdropTone {
+                    region_id,
+                    luma: luma.min(1000) as u16,
+                    spread: spread.min(1000) as u16,
+                    hue: hue.min(359) as u16,
+                    chroma: chroma.min(1000) as u16,
+                });
             }
         }
     }
