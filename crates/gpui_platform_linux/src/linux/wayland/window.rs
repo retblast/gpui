@@ -2554,6 +2554,10 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().backdrop_tones.get(&region_id).copied()
     }
 
+    fn backdrop_tones(&self) -> Vec<BackdropTone> {
+        self.borrow().backdrop_tones.values().copied().collect()
+    }
+
     fn on_backdrop_tone(&self, callback: Box<dyn FnMut(BackdropTone)>) {
         self.0.callbacks.borrow_mut().backdrop_tone = Some(callback);
     }

@@ -770,6 +770,10 @@ impl PlatformWindow for TestWindow {
         self.0.lock().backdrop_tones.get(&region_id).copied()
     }
 
+    fn backdrop_tones(&self) -> Vec<BackdropTone> {
+        self.0.lock().backdrop_tones.values().copied().collect()
+    }
+
     fn on_backdrop_tone(&self, callback: Box<dyn FnMut(BackdropTone)>) {
         self.0.lock().backdrop_tone_callback = Some(callback);
     }

@@ -1858,6 +1858,14 @@ impl Window {
         let appearance = platform_window.appearance();
         let cursor_light = platform_window.cursor_light_position();
         let cursor_light_space = platform_window.cursor_light_space();
+        let backdrop_tones: HashMap<u32, gpui::BackdropTone> = platform_window
+            .backdrop_tones()
+            .into_iter()
+            .map(|tone| {
+                let tone = tone.clamped();
+                (tone.region_id, tone)
+            })
+            .collect();
         let text_system = Rc::new(WindowTextSystem::new(cx.text_system().clone()));
         #[cfg(feature = "profiler")]
         let clock = cx.background_executor().clock();
@@ -2623,7 +2631,7 @@ impl Window {
             cursor_light,
             cursor_light_space,
             cursor_light_observers: SingleSubscriberSet::new(),
-            backdrop_tones: HashMap::new(),
+            backdrop_tones,
             backdrop_tone_observers: SingleSubscriberSet::new(),
             active,
             visibility,

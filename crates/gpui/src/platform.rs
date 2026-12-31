@@ -1380,12 +1380,15 @@ pub struct BackdropTone {
 
 impl BackdropTone {
     /// Clamps `luma`, `spread`, and `chroma` to `0..=1000` and `hue` to
-    /// `0..=359`.
+    /// `0..=359`. Normalizes `hue` to `0` when `chroma == 0`.
     pub fn clamped(mut self) -> Self {
         self.luma = self.luma.min(1000);
         self.spread = self.spread.min(1000);
         self.chroma = self.chroma.min(1000);
         self.hue = self.hue.min(359);
+        if self.chroma == 0 {
+            self.hue = 0;
+        }
         self
     }
 }
@@ -1505,6 +1508,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// platform supplies one.
     fn backdrop_tone(&self, _region_id: u32) -> Option<BackdropTone> {
         None
+    }
+
+    /// Returns all coarse backdrop tones currently known by the platform.
+    fn backdrop_tones(&self) -> Vec<BackdropTone> {
+        Vec::new()
     }
 
     /// Registers the callback invoked when a managed region's backdrop

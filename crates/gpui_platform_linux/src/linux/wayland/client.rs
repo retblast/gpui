@@ -1993,13 +1993,16 @@ impl Dispatch<MeniscusMaterialManagerV1, ()> for WaylandClientStatePtr {
                 chroma,
                 ..
             } => {
-                window.set_backdrop_tone(BackdropTone {
-                    region_id,
-                    luma: luma.min(1000) as u16,
-                    spread: spread.min(1000) as u16,
-                    hue: hue.min(359) as u16,
-                    chroma: chroma.min(1000) as u16,
-                });
+                window.set_backdrop_tone(
+                    BackdropTone {
+                        region_id,
+                        luma: luma.min(1000) as u16,
+                        spread: spread.min(1000) as u16,
+                        hue: hue.min(359) as u16,
+                        chroma: chroma.min(1000) as u16,
+                    }
+                    .clamped(),
+                );
             }
         }
     }

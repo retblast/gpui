@@ -389,8 +389,8 @@ impl From<CompositorLayerElement> for AnyElement {
 mod tests {
     use super::*;
     use crate::{
-        BackdropTone, Context, CursorLightSpace, Render, TestAppContext, div, point, prelude::*,
-        px, size,
+        BackdropTone, Context, CursorLightSpace, PlatformWindow, Render, TestAppContext, div,
+        point, prelude::*, px, size,
     };
 
     #[test]
@@ -756,12 +756,106 @@ mod tests {
                         region_id: 8,
                         luma: 42,
                         spread: 17,
-                        hue: 90,
+                        hue: 0,
                         chroma: 0,
                     })
                 );
             })
             .unwrap();
         assert_eq!(notifications.get(), 2);
+    }
+
+    #[test]
+    fn test_backdrop_tone_clamped_normalizes_hue_when_chroma_zero() {
+        let clamped = BackdropTone {
+            region_id: 1,
+            luma: 500,
+            spread: 100,
+            hue: 240,
+            chroma: 0,
+        }
+        .clamped();
+        assert_eq!(clamped.hue, 0);
+        assert_eq!(
+            clamped,
+            BackdropTone {
+                region_id: 1,
+                luma: 500,
+                spread: 100,
+                hue: 0,
+                chroma: 0,
+            }
+        );
+    }
+
+    #[gpui::test]
+    fn test_simulate_backdrop_tone_normalizes_hue_when_chroma_zero(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let platform = cx.test_window(window.into());
+
+        platform.simulate_backdrop_tone(BackdropTone {
+            region_id: 1,
+            luma: 500,
+            spread: 100,
+            hue: 240,
+            chroma: 0,
+        });
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(
+                    window.backdrop_tone(1),
+                    Some(BackdropTone {
+                        region_id: 1,
+                        luma: 500,
+                        spread: 100,
+                        hue: 0,
+                        chroma: 0,
+                    })
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn test_platform_backdrop_tones_returns_stored_entries(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let platform = cx.test_window(window.into());
+
+        platform.simulate_backdrop_tone(BackdropTone {
+            region_id: 1,
+            luma: 500,
+            spread: 100,
+            hue: 240,
+            chroma: 0,
+        });
+        platform.simulate_backdrop_tone(BackdropTone {
+            region_id: 2,
+            luma: 300,
+            spread: 50,
+            hue: 120,
+            chroma: 400,
+        });
+
+        let mut tones = platform.backdrop_tones();
+        tones.sort_by_key(|tone| tone.region_id);
+        assert_eq!(
+            tones,
+            vec![
+                BackdropTone {
+                    region_id: 1,
+                    luma: 500,
+                    spread: 100,
+                    hue: 0,
+                    chroma: 0,
+                },
+                BackdropTone {
+                    region_id: 2,
+                    luma: 300,
+                    spread: 50,
+                    hue: 120,
+                    chroma: 400,
+                },
+            ]
+        );
     }
 }
