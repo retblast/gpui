@@ -888,10 +888,11 @@ impl WaylandWindowState {
     }
 
     fn managed_region_id(region: &CompositorRegion) -> u32 {
-        // The tag identifies a widget for the life of the window. Hash it so
-        // the region id survives geometry changes and frame rebuilds.
+        // The element id identifies a widget for the life of the window. Hash
+        // it so the region id survives geometry changes, frame rebuilds, and
+        // batch reordering.
         let mut hash = 0x811c_9dc5u32;
-        for byte in region.tag.as_str().as_bytes() {
+        for byte in region.element_id.to_string().as_bytes() {
             hash ^= u32::from(*byte);
             hash = hash.wrapping_mul(0x0100_0193);
         }
@@ -906,8 +907,9 @@ impl WaylandWindowState {
             .map(|region| {
                 let mut id = Self::managed_region_id(region);
                 while !used.insert(id) {
-                    // Duplicate tag (or hash collision): advance monotonically
-                    // from the hashed base until the id is distinct in this batch.
+                    // Duplicate element id (or hash collision): advance
+                    // monotonically from the hashed base until the id is
+                    // distinct in this batch.
                     id = id.wrapping_add(1);
                 }
                 id
@@ -3263,6 +3265,54 @@ mod presentation_state_tests {
         assert!(!PresentationState::Presented.requires_presentation());
         assert!(PresentationState::RetryBeforeFirstPresent.requires_presentation());
         assert!(PresentationState::RetryAfterPresent.requires_presentation());
+    }
+}
+
+#[cfg(test)]
+mod managed_region_id_tests {
+    use super::*;
+    use gpui::{CompositorRegion, ElementId};
+
+    fn region(element_id: ElementId, tag: &str) -> CompositorRegion {
+        CompositorRegion::new(10., 10., 20., 20., 5., tag, element_id)
+    }
+
+    #[test]
+    fn test_managed_region_id_stable_across_geometry_change() {
+        let element_id = ElementId::named_usize("button", 1);
+        let a = region(element_id, "glass");
+        let b = CompositorRegion {
+            x: 100.,
+            y: 200.,
+            width: 50.,
+            height: 60.,
+            ..a.clone()
+        };
+        assert_eq!(
+            WaylandWindowState::managed_region_id(&a),
+            WaylandWindowState::managed_region_id(&b)
+        );
+    }
+
+    #[test]
+    fn test_managed_region_id_order_independent() {
+        let region_a = region(ElementId::named_usize("a", 1), "glass");
+        let region_b = region(ElementId::named_usize("b", 2), "frost");
+        let regions_1 = vec![region_a.clone(), region_b.clone()];
+        let regions_2 = vec![region_b, region_a];
+        let ids_1 = WaylandWindowState::managed_region_ids(&regions_1);
+        let ids_2 = WaylandWindowState::managed_region_ids(&regions_2);
+        // Same element_id maps to the same region id regardless of batch position.
+        assert_eq!(ids_1[0], ids_2[1]);
+        assert_eq!(ids_1[1], ids_2[0]);
+    }
+
+    #[test]
+    fn test_duplicate_element_ids_get_unique_ids() {
+        let id = ElementId::named_usize("dup", 1);
+        let regions = vec![region(id.clone(), "glass"), region(id, "frost")];
+        let ids = WaylandWindowState::managed_region_ids(&regions);
+        assert_ne!(ids[0], ids[1]);
     }
 }
 

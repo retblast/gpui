@@ -87,6 +87,13 @@ pub struct CompositorRegion {
     pub radius: f32,
     /// Opaque semantic key interpreted by the compositor.
     pub tag: CompositorTag,
+    /// Stable widget identity used to derive the managed region id.
+    ///
+    /// The Linux Wayland backend derives the protocol `region_id` from this
+    /// value. Using a stable element id keeps the id independent of batch
+    /// order and geometry changes, so compositor per-region state follows
+    /// the widget across layout changes.
+    pub element_id: ElementId,
     /// Version 6 optional surface-local clip rectangle as
     /// `(clip_x, clip_y, clip_w, clip_h)`.
     ///
@@ -110,6 +117,7 @@ impl CompositorRegion {
         height: f32,
         radius: f32,
         tag: impl Into<CompositorTag>,
+        element_id: impl Into<ElementId>,
     ) -> Self {
         Self {
             x,
@@ -118,6 +126,7 @@ impl CompositorRegion {
             height,
             radius,
             tag: tag.into(),
+            element_id: element_id.into(),
             clip_rect: None,
             z_order: 0,
         }
@@ -134,6 +143,7 @@ impl CompositorRegion {
         tag: impl Into<CompositorTag>,
         clip_rect: Option<[f32; 4]>,
         z_order: i32,
+        element_id: impl Into<ElementId>,
     ) -> Self {
         Self {
             x,
@@ -142,6 +152,7 @@ impl CompositorRegion {
             height,
             radius,
             tag: tag.into(),
+            element_id: element_id.into(),
             clip_rect,
             z_order,
         }
@@ -215,6 +226,7 @@ impl CompositorRegion {
             height,
             radius,
             tag: self.tag,
+            element_id: self.element_id,
             clip_rect: output_clip_rect,
             z_order: self.z_order,
         })
@@ -396,23 +408,35 @@ mod tests {
     #[test]
     fn test_compositor_region_clips_and_clamps() {
         let surface = size(px(64.), px(40.));
-        let region = CompositorRegion::new(-4., 6., 80., 30., 15., "glass");
+        let region = CompositorRegion::new(-4., 6., 80., 30., 15., "glass", ElementId::Integer(0));
         assert_eq!(
             region.clipped(surface),
-            Some(CompositorRegion::new(0., 6., 64., 30., 15., "glass"))
+            Some(CompositorRegion::new(
+                0.,
+                6.,
+                64.,
+                30.,
+                15.,
+                "glass",
+                ElementId::Integer(0)
+            ))
         );
-        let square = CompositorRegion::new(0., 0., 20., 10., 99., "frost").clipped(surface);
+        let square = CompositorRegion::new(0., 0., 20., 10., 99., "frost", ElementId::Integer(0))
+            .clipped(surface);
         assert_eq!(square.map(|r| r.radius), Some(5.));
         assert_eq!(
-            CompositorRegion::new(100., 0., 10., 10., 0., "glass").clipped(surface),
+            CompositorRegion::new(100., 0., 10., 10., 0., "glass", ElementId::Integer(0))
+                .clipped(surface),
             None
         );
         assert_eq!(
-            CompositorRegion::new(0., 0., 0., 10., 0., "glass").clipped(surface),
+            CompositorRegion::new(0., 0., 0., 10., 0., "glass", ElementId::Integer(0))
+                .clipped(surface),
             None
         );
         assert_eq!(
-            CompositorRegion::new(f32::NAN, 0., 10., 10., 0., "glass").clipped(surface),
+            CompositorRegion::new(f32::NAN, 0., 10., 10., 0., "glass", ElementId::Integer(0))
+                .clipped(surface),
             None
         );
     }
@@ -421,20 +445,30 @@ mod tests {
     fn test_normalize_compositor_regions_bounds_and_orders() {
         let surface = size(px(100.), px(80.));
         let regions = vec![
-            CompositorRegion::new(10., 10., 20., 20., 99., "a"),
-            CompositorRegion::new(-10., 0., 0., 10., 0., "empty"),
-            CompositorRegion::new(80., 60., 40., 40., 10., "b"),
+            CompositorRegion::new(10., 10., 20., 20., 99., "a", ElementId::Integer(0)),
+            CompositorRegion::new(-10., 0., 0., 10., 0., "empty", ElementId::Integer(0)),
+            CompositorRegion::new(80., 60., 40., 40., 10., "b", ElementId::Integer(0)),
         ];
         assert_eq!(
             normalize_compositor_regions(&regions, surface),
             vec![
-                CompositorRegion::new(10., 10., 20., 20., 10., "a"),
-                CompositorRegion::new(80., 60., 20., 20., 10., "b"),
+                CompositorRegion::new(10., 10., 20., 20., 10., "a", ElementId::Integer(0)),
+                CompositorRegion::new(80., 60., 20., 20., 10., "b", ElementId::Integer(0)),
             ]
         );
 
         let many: Vec<_> = (0..MAX_COMPOSITOR_REGIONS + 5)
-            .map(|i| CompositorRegion::new(0., 0., 10., 10., 0., format!("tag-{i}")))
+            .map(|i| {
+                CompositorRegion::new(
+                    0.,
+                    0.,
+                    10.,
+                    10.,
+                    0.,
+                    format!("tag-{i}"),
+                    ElementId::Integer(0),
+                )
+            })
             .collect();
         let normalized = normalize_compositor_regions(&many, surface);
         assert_eq!(normalized.len(), MAX_COMPOSITOR_REGIONS);
@@ -464,6 +498,7 @@ mod tests {
             "glass",
             Some([20., 20., 100., 100.]),
             7,
+            ElementId::Integer(0),
         );
         let normalized = normalize_compositor_regions(&[region], surface);
         assert_eq!(normalized.len(), 1);
@@ -476,7 +511,17 @@ mod tests {
         assert_eq!(normalized.clip_rect, Some([20., 20., 100., 100.]));
         assert_eq!(normalized.z_order, 7);
 
-        let no_clip = CompositorRegion::new_v6(0., 0., 10., 20., 4., "frost", None, -3);
+        let no_clip = CompositorRegion::new_v6(
+            0.,
+            0.,
+            10.,
+            20.,
+            4.,
+            "frost",
+            None,
+            -3,
+            ElementId::Integer(0),
+        );
         let normalized = normalize_compositor_regions(&[no_clip], surface);
         assert_eq!(normalized[0].clip_rect, None);
         assert_eq!(normalized[0].z_order, -3);
@@ -490,6 +535,7 @@ mod tests {
             "glass",
             Some([50., 50., 0., 100.]),
             1,
+            ElementId::Integer(0),
         );
         let normalized = normalize_compositor_regions(&[surface_only], surface);
         assert_eq!(normalized[0].x, 10.);
@@ -502,8 +548,18 @@ mod tests {
     #[test]
     fn test_compositor_region_batch_unchanged_no_op() {
         let regions = vec![
-            CompositorRegion::new_v6(1., 2., 3., 4., 5., "glass", Some([0., 0., 10., 10.]), 2),
-            CompositorRegion::new(6., 7., 8., 9., 1., "frost"),
+            CompositorRegion::new_v6(
+                1.,
+                2.,
+                3.,
+                4.,
+                5.,
+                "glass",
+                Some([0., 0., 10., 10.]),
+                2,
+                ElementId::Integer(0),
+            ),
+            CompositorRegion::new(6., 7., 8., 9., 1., "frost", ElementId::Integer(0)),
         ];
         let batch = CompositorRegionBatch {
             layer: CompositorLayer::Overlay,
@@ -515,7 +571,17 @@ mod tests {
 
         let changed_clip = CompositorRegionBatch {
             regions: vec![
-                CompositorRegion::new_v6(1., 2., 3., 4., 5., "glass", Some([1., 2., 10., 10.]), 2),
+                CompositorRegion::new_v6(
+                    1.,
+                    2.,
+                    3.,
+                    4.,
+                    5.,
+                    "glass",
+                    Some([1., 2., 10., 10.]),
+                    2,
+                    ElementId::Integer(0),
+                ),
                 regions[1].clone(),
             ],
             ..batch
@@ -524,7 +590,17 @@ mod tests {
 
         let changed_z_order = CompositorRegionBatch {
             regions: vec![
-                CompositorRegion::new_v6(1., 2., 3., 4., 5., "glass", Some([0., 0., 10., 10.]), 3),
+                CompositorRegion::new_v6(
+                    1.,
+                    2.,
+                    3.,
+                    4.,
+                    5.,
+                    "glass",
+                    Some([0., 0., 10., 10.]),
+                    3,
+                    ElementId::Integer(0),
+                ),
                 regions[1].clone(),
             ],
             ..batch
@@ -556,7 +632,7 @@ mod tests {
     fn test_compositor_regions_follow_layer_split(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| Empty);
         let platform = cx.test_window(window.into());
-        let region = CompositorRegion::new(4., 6., 80., 30., 15., "glass");
+        let region = CompositorRegion::new(4., 6., 80., 30., 15., "glass", ElementId::Integer(0));
 
         window
             .update(cx, |_, window, _| {

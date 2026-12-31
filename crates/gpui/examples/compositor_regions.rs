@@ -4,8 +4,8 @@
 mod example_support;
 
 use gpui::{
-    App, Bounds, CompositorLayer, CompositorLayerSplit, CompositorRegion, Context, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Size, Window, WindowBounds,
+    App, Bounds, CompositorLayer, CompositorLayerSplit, CompositorRegion, Context, ElementId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Size, Window, WindowBounds,
     WindowOptions, compositor_layer, div, prelude::*, px, rgb, rgba, size,
 };
 use gpui_platform::application;
@@ -120,6 +120,7 @@ impl CompositorRegionsDemo {
             f32::from(bounds.size.height),
             radius,
             tag,
+            ElementId::named_usize("compositor-demo", 0),
         )
     }
 
