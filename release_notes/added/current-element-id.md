@@ -1,0 +1,1 @@
+gpui: Add `Window::current_element_id`, which returns the innermost element id active during the current paint, prepaint, or request_layout call, or `None` outside element drawing. Paint closures can use it to read the identity of the element being drawn, for example to give compositor regions a stable per-widget id.

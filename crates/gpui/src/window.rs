@@ -3899,6 +3899,16 @@ impl Window {
         result
     }
 
+    /// The innermost element id active during the current paint, prepaint, or
+    /// request_layout call, or `None` when called outside element drawing.
+    ///
+    /// Elements that declare no id push nothing onto the stack, so this returns
+    /// the nearest ancestor element that did. Paint closures can use it to read
+    /// the identity of the element being drawn.
+    pub fn current_element_id(&self) -> Option<ElementId> {
+        self.element_id_stack.last().cloned()
+    }
+
     /// Executes the provided function with the specified rem size.
     ///
     /// This method must only be called as part of element drawing.
@@ -9707,7 +9717,7 @@ mod tests {
     use crate::executor::TaskExt as _;
     use crate::{
         AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds, ContentMask,
-        Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Empty, Entity,
+        Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, ElementId, Empty, Entity,
         ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
         InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
         LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
@@ -9717,6 +9727,42 @@ mod tests {
         WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
         size,
     };
+
+    #[gpui::test]
+    fn test_current_element_id_returns_innermost_pushed(cx: &mut TestAppContext) {
+        // current_element_id reads the top of the element id stack, which
+        // with_id and the draw pipeline push during element drawing.
+        cx.add_empty_window()
+            .draw(Point::default(), size(px(10.), px(10.)), |_, _| {
+                canvas(
+                    |_, _, _| {},
+                    |_, _, window, _| {
+                        let id = ElementId::named_usize("widget", 1);
+                        let seen = window.with_id(id.clone(), |window| window.current_element_id());
+                        assert_eq!(seen, Some(id));
+                    },
+                )
+            });
+    }
+
+    #[gpui::test]
+    fn test_current_element_id_sees_ancestor_id_in_canvas_paint(cx: &mut TestAppContext) {
+        // A canvas declares no id of its own. When it paints under an identified
+        // element, current_element_id returns that ancestor's id so paint closures
+        // can read a stable per-widget identity (gpui #27).
+        cx.add_empty_window()
+            .draw(Point::default(), size(px(20.), px(20.)), |_, _| {
+                div().id("test-widget").size_full().child(canvas(
+                    |_, _, _| {},
+                    |_, _, window, _| {
+                        assert_eq!(
+                            window.current_element_id(),
+                            Some(ElementId::from("test-widget"))
+                        );
+                    },
+                ))
+            });
+    }
 
     #[gpui::test]
     fn borrowed_and_owned_element_state_share_a_slot(cx: &mut TestAppContext) {
