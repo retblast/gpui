@@ -4,14 +4,13 @@ struct Projection {
     origin: vec2<f32>,
     source_origin: vec2<f32>,
     source_size: vec2<f32>,
+    target_size: vec2<f32>,
     angles: vec2<f32>,
     distance_and_depth: vec2<f32>,
     blur: f32,
     mask_radius: f32,
     mask_enabled: u32,
     pad0: u32,
-    pad1: u32,
-    pad2: u32,
     mask_bounds: vec4<f32>,
 }
 
@@ -44,16 +43,19 @@ struct Vertex {
 // the former 5x5 tent kernel at one fifth of the texture fetches; the
 // sampler's own filtering supplies the cross-axis smoothing.
 fn sample_blurred(uv: vec2<f32>) -> vec4<f32> {
+    let tex_scale = geometry.source_size / geometry.target_size;
+    let max_uv = max(tex_scale - vec2<f32>(0.5) / geometry.target_size, vec2<f32>(0.0));
+    let tex_uv = clamp(uv * tex_scale, vec2<f32>(0.0), max_uv);
     if (geometry.blur <= 0.0) {
-        return textureSampleLevel(layer, layer_sampler, uv, 0.0);
+        return textureSampleLevel(layer, layer_sampler, tex_uv, 0.0);
     }
-    let step = vec2<f32>(geometry.blur * 0.5) / geometry.source_size;
-    var total = textureSampleLevel(layer, layer_sampler, uv, 0.0) * 0.5;
+    let step = vec2<f32>(geometry.blur * 0.5) / geometry.target_size;
+    var total = textureSampleLevel(layer, layer_sampler, tex_uv, 0.0) * 0.5;
     for (var sign = -1; sign <= 1; sign = sign + 2) {
         let offset = vec2<f32>(f32(sign), f32(sign)) * step;
-        total = total + textureSampleLevel(layer, layer_sampler, uv + offset, 0.0) * 0.125;
-        total = total
-            + textureSampleLevel(layer, layer_sampler, uv + vec2<f32>(f32(sign), -f32(sign)) * step, 0.0) * 0.125;
+        let offset_alt = vec2<f32>(f32(sign), -f32(sign)) * step;
+        total = total + textureSampleLevel(layer, layer_sampler, clamp(tex_uv + offset, vec2<f32>(0.0), max_uv), 0.0) * 0.125;
+        total = total + textureSampleLevel(layer, layer_sampler, clamp(tex_uv + offset_alt, vec2<f32>(0.0), max_uv), 0.0) * 0.125;
     }
     return total;
 }
