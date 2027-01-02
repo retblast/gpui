@@ -1271,6 +1271,11 @@ impl WaylandWindow {
         let layer_unchanged = |revision: u64, animations: bool, layer: CompositorLayer| {
             !animations && state.last_committed_revisions[layer.index()] == Some(revision)
         };
+        let base_unchanged = layer_unchanged(
+            base.revision(),
+            base.has_animations(),
+            CompositorLayer::Base,
+        );
         // No overlay layer means no overlay work to skip; base must still
         // be unchanged for the early return to apply.
         let overlay_unchanged = overlay.map_or(true, |scene| {
@@ -1280,12 +1285,7 @@ impl WaylandWindow {
                 CompositorLayer::Overlay,
             )
         });
-        if layer_unchanged(
-            base.revision(),
-            base.has_animations(),
-            CompositorLayer::Base,
-        ) && overlay_unchanged
-        {
+        if base_unchanged && overlay_unchanged {
             state.redraw_requested = false;
             return gpui::DrawOutcome::Presented;
         }
@@ -1297,6 +1297,8 @@ impl WaylandWindow {
             state.pending_frame_callback = Some(callback);
         }
 
+        let mut overlay_drawn = false;
+        let mut overlay_presented = false;
         let mut overlay_needs_redraw = false;
         if let (Some(scene), Some(overlay)) = (overlay, state.overlay.as_mut())
             && !overlay_unchanged
@@ -1304,7 +1306,26 @@ impl WaylandWindow {
             let presented = overlay.renderer.draw(scene);
             state.last_committed_revisions[CompositorLayer::Overlay.index()] =
                 Some(scene.revision());
+            overlay_drawn = true;
+            overlay_presented = presented;
             overlay_needs_redraw = !presented || overlay.renderer.needs_redraw();
+        }
+
+        if !should_draw_base(base_unchanged, overlay_drawn) {
+            // The overlay subsurface is synchronized, so commit the parent
+            // surface to latch the overlay buffer, compositor regions, and
+            // frame callback without re-rendering the unchanged base swapchain.
+            state.surface.commit();
+            state.presentation = if overlay_presented {
+                PresentationState::Presented
+            } else {
+                state.presentation.failed()
+            };
+            self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+            if overlay_needs_redraw {
+                state.redraw_requested = true;
+            }
+            return gpui::DrawOutcome::Presented;
         }
 
         let Some(renderer) = state.renderer.as_mut() else {
@@ -3316,6 +3337,10 @@ mod managed_region_id_tests {
     }
 }
 
+fn should_draw_base(base_unchanged: bool, overlay_drawn: bool) -> bool {
+    !base_unchanged || !overlay_drawn
+}
+
 #[cfg(test)]
 mod rounded_rect_tests {
     use super::add_rounded_rect;
@@ -3378,5 +3403,13 @@ mod rounded_rect_tests {
             let area = Bounds::new(point(10, 20), dimensions);
             assert!(rectangles(area, Corners::all(px(4.0))).is_empty());
         }
+    }
+
+    #[test]
+    fn test_wayland_window_should_draw_base_skips_when_only_overlay_changed() {
+        assert!(!super::should_draw_base(true, true));
+        assert!(super::should_draw_base(true, false));
+        assert!(super::should_draw_base(false, true));
+        assert!(super::should_draw_base(false, false));
     }
 }
