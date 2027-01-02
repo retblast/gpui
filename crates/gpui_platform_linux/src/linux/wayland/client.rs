@@ -851,31 +851,35 @@ impl WaylandClientState {
         self.cursor_hidden_window = Some(focused_window);
     }
 
-    fn restore_cursor_after_hide(&mut self) {
+    fn restore_cursor_after_hide(&mut self) -> bool {
         if self.cursor_hidden_window.take().is_none() {
-            return;
+            return false;
         }
-        let Some(style) = self.cursor_style else {
-            return;
-        };
-        let serial = self.serial_tracker.get(SerialKind::MouseEnter);
-        if let Some(cursor_shape_device) = &self.cursor_shape_device {
-            cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
-            return;
-        }
+        let style = restore_cursor_style(self.cursor_style);
         let Some(focused_window) = self.mouse_focused_window.clone() else {
             log::warn!(
                 "wayland: no focused surface to restore cursor style {:?} after hide; cursor may stay invisible",
                 style
             );
-            return;
+            return false;
         };
+        let Some(serial) = self.serial_tracker.get_tracked(SerialKind::MouseEnter) else {
+            log::warn!(
+                "wayland: missing mouse-enter serial to restore cursor style {:?} after hide",
+                style
+            );
+            return false;
+        };
+        if let Some(cursor_shape_device) = &self.cursor_shape_device {
+            cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
+            return true;
+        }
         let Some(wl_pointer) = self.wl_pointer.clone() else {
             log::warn!(
                 "wayland: no wl_pointer to restore cursor style {:?} after hide; cursor may stay invisible",
                 style
             );
-            return;
+            return false;
         };
         let scale = focused_window.primary_output_scale();
         self.cursor.set_icon(
@@ -884,7 +888,12 @@ impl WaylandClientState {
             cursor_style_to_icon_names(style),
             scale,
         );
+        true
     }
+}
+
+fn restore_cursor_style(active: Option<CursorStyle>) -> CursorStyle {
+    active.unwrap_or(CursorStyle::Arrow)
 }
 
 /// A connection to the Wayland compositor.
@@ -2564,8 +2573,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.mouse_focused_window = Some(window.clone());
 
                     state.enter_token = None;
-                    state.restore_cursor_after_hide();
-                    if let Some(style) = state.cursor_style {
+                    let restored = state.restore_cursor_after_hide();
+                    if !restored && let Some(style) = state.cursor_style {
                         if let Some(cursor_shape_device) = &state.cursor_shape_device {
                             cursor_shape_device.set_shape(serial, to_shape(style));
                         } else {
@@ -3694,6 +3703,28 @@ mod tests {
         assert_eq!(
             text_input.cursor_rectangles.borrow().as_slice(),
             &[(10, 20, 1, 18)]
+        );
+    }
+
+    #[test]
+    fn test_wayland_client_restore_cursor_style_defaults_to_arrow() {
+        assert_eq!(restore_cursor_style(None), CursorStyle::Arrow);
+        assert_eq!(
+            restore_cursor_style(Some(CursorStyle::IBeam)),
+            CursorStyle::IBeam
+        );
+    }
+
+    #[test]
+    fn test_wayland_serial_tracker_distinguishes_zero_from_missing() {
+        let mut tracker = SerialTracker::new();
+        assert_eq!(tracker.get_tracked(SerialKind::MouseEnter), None);
+        tracker.update(SerialKind::MouseEnter, 0);
+        assert_eq!(
+            tracker
+                .get_tracked(SerialKind::MouseEnter)
+                .map(super::super::serial::Serial::as_raw),
+            Some(0)
         );
     }
 

@@ -80,6 +80,13 @@ impl SerialTracker {
         self.serials.insert(kind, serial);
     }
 
+    /// Returns the latest tracked serial of the provided [`SerialKind`], or
+    /// `None` if no serial of that kind has been observed (distinguishing an
+    /// unobserved kind from a legitimate serial value of `0`).
+    pub(super) fn get_tracked(&self, kind: SerialKind) -> Option<Serial> {
+        self.serials.get(&kind).copied()
+    }
+
     /// Returns the latest tracked serial of the provided [`SerialKind`].
     ///
     /// Returns a serial with a raw value of 0 if the kind has not been tracked.
