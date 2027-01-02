@@ -381,6 +381,416 @@ pub struct WgpuRenderer {
     observed_error_generation: u64,
     last_surface_error: Option<String>,
     needs_redraw: bool,
+    damage_tracker: SceneDamageTracker,
+}
+
+#[derive(Default)]
+struct SceneDamageTracker {
+    last_size: Option<Size<DevicePixels>>,
+    last_entries: Vec<(u64, wgpu::wgt::Rect<u32>)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DamageUpdate {
+    /// No primitive changed since the last presented frame.
+    Unchanged,
+    /// Full-surface damage is required (first frame, resize, unsupported scene
+    /// primitive, or changed area above 80%).
+    Full,
+    /// Disjoint non-empty damage rectangles within surface bounds.
+    Regions(Vec<wgpu::wgt::Rect<u32>>),
+}
+
+impl SceneDamageTracker {
+    fn reset(&mut self) {
+        self.last_size = None;
+        self.last_entries.clear();
+    }
+
+    fn compute(&mut self, scene: &Scene, size: Size<DevicePixels>) -> DamageUpdate {
+        let width = size.width.0.max(0) as u32;
+        let height = size.height.0.max(0) as u32;
+        if width == 0
+            || height == 0
+            || scene.has_animations()
+            || !scene.paths.is_empty()
+            || !scene.surfaces.is_empty()
+            || !scene.native_views.is_empty()
+            || scene.projective_passes().is_some()
+        {
+            self.reset();
+            return DamageUpdate::Full;
+        }
+
+        let current = collect_scene_damage_entries(scene, width, height);
+        let result = if self.last_size != Some(size) {
+            DamageUpdate::Full
+        } else {
+            diff_damage_entries(&self.last_entries, &current, width, height)
+        };
+        self.last_size = Some(size);
+        self.last_entries = current;
+        result
+    }
+}
+
+fn clamp_damage_rect(
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    surface_w: u32,
+    surface_h: u32,
+) -> Option<wgpu::wgt::Rect<u32>> {
+    let x0 = left.floor().clamp(0.0, surface_w as f32) as u32;
+    let y0 = top.floor().clamp(0.0, surface_h as f32) as u32;
+    let x1 = right.ceil().clamp(0.0, surface_w as f32) as u32;
+    let y1 = bottom.ceil().clamp(0.0, surface_h as f32) as u32;
+    (x1 > x0 && y1 > y0).then_some(wgpu::wgt::Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    })
+}
+
+/// Maximum disjoint damage rectangles forwarded to `present_with_damage`
+/// (`VK_KHR_incremental_present` / `wl_surface.damage_buffer`).
+const MAX_DAMAGE_RECTS: usize = 8;
+
+fn rect_area(rect: wgpu::wgt::Rect<u32>) -> u64 {
+    u64::from(rect.w) * u64::from(rect.h)
+}
+
+fn rect_union(a: wgpu::wgt::Rect<u32>, b: wgpu::wgt::Rect<u32>) -> wgpu::wgt::Rect<u32> {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = a.x.saturating_add(a.w).max(b.x.saturating_add(b.w));
+    let y1 = a.y.saturating_add(a.h).max(b.y.saturating_add(b.h));
+    wgpu::wgt::Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    }
+}
+
+fn rects_overlap_or_touch(a: wgpu::wgt::Rect<u32>, b: wgpu::wgt::Rect<u32>) -> bool {
+    a.x <= b.x.saturating_add(b.w)
+        && b.x <= a.x.saturating_add(a.w)
+        && a.y <= b.y.saturating_add(b.h)
+        && b.y <= a.y.saturating_add(a.h)
+}
+
+/// Coalesce overlapping/touching rectangles and cap at `MAX_DAMAGE_RECTS` by
+/// merging the pair with the smallest wasted area. Returns empty (meaning
+/// full-surface damage) when total area exceeds 80% of the surface.
+fn pack_damage_rects(
+    mut rects: Vec<wgpu::wgt::Rect<u32>>,
+    surface_w: u32,
+    surface_h: u32,
+) -> Vec<wgpu::wgt::Rect<u32>> {
+    rects.retain(|r| r.w > 0 && r.h > 0);
+    if rects.is_empty() {
+        return Vec::new();
+    }
+
+    // Merge overlapping or touching rectangles until none remain.
+    let mut merged = true;
+    while merged {
+        merged = false;
+        let mut i = 0;
+        while i < rects.len() {
+            let mut j = i + 1;
+            while j < rects.len() {
+                if rects_overlap_or_touch(rects[i], rects[j]) {
+                    rects[i] = rect_union(rects[i], rects[j]);
+                    rects.swap_remove(j);
+                    merged = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // Cap rectangle count by merging the pair that wastes the fewest pixels.
+    while rects.len() > MAX_DAMAGE_RECTS {
+        let mut best = (0usize, 1usize, u64::MAX);
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let u = rect_union(rects[i], rects[j]);
+                let waste = rect_area(u)
+                    .saturating_sub(rect_area(rects[i]))
+                    .saturating_sub(rect_area(rects[j]));
+                if waste < best.2 {
+                    best = (i, j, waste);
+                }
+            }
+        }
+        let merged_rect = rect_union(rects[best.0], rects[best.1]);
+        rects[best.0] = merged_rect;
+        rects.swap_remove(best.1);
+    }
+
+    let surface_area = u64::from(surface_w) * u64::from(surface_h);
+    let total_area: u64 = rects.iter().copied().map(rect_area).sum();
+    if surface_area == 0 || total_area * 5 > surface_area * 4 {
+        Vec::new()
+    } else {
+        rects
+    }
+}
+
+fn hash_f32(state: &mut impl std::hash::Hasher, value: f32) {
+    state.write_u32(value.to_bits());
+}
+
+fn hash_hsla(state: &mut impl std::hash::Hasher, color: gpui::Hsla) {
+    hash_f32(state, color.h);
+    hash_f32(state, color.s);
+    hash_f32(state, color.l);
+    hash_f32(state, color.a);
+}
+
+fn hash_corners(state: &mut impl std::hash::Hasher, corners: gpui::Corners<gpui::ScaledPixels>) {
+    hash_f32(state, corners.top_left.0);
+    hash_f32(state, corners.top_right.0);
+    hash_f32(state, corners.bottom_right.0);
+    hash_f32(state, corners.bottom_left.0);
+}
+
+fn hash_transform(state: &mut impl std::hash::Hasher, matrix: gpui::TransformationMatrix) {
+    hash_f32(state, matrix.rotation_scale[0][0]);
+    hash_f32(state, matrix.rotation_scale[0][1]);
+    hash_f32(state, matrix.rotation_scale[1][0]);
+    hash_f32(state, matrix.rotation_scale[1][1]);
+    hash_f32(state, matrix.translation[0]);
+    hash_f32(state, matrix.translation[1]);
+}
+
+fn hash_tile(state: &mut impl std::hash::Hasher, tile: &gpui::AtlasTile) {
+    use std::hash::Hash as _;
+    tile.texture_id.index.hash(state);
+    (tile.texture_id.kind as u32).hash(state);
+    tile.tile_id.0.hash(state);
+    tile.bounds.origin.x.0.hash(state);
+    tile.bounds.origin.y.0.hash(state);
+    tile.bounds.size.width.0.hash(state);
+    tile.bounds.size.height.0.hash(state);
+}
+
+fn hash_bounds(state: &mut impl std::hash::Hasher, bounds: gpui::Bounds<gpui::ScaledPixels>) {
+    hash_f32(state, bounds.origin.x.0);
+    hash_f32(state, bounds.origin.y.0);
+    hash_f32(state, bounds.size.width.0);
+    hash_f32(state, bounds.size.height.0);
+}
+
+fn collect_scene_damage_entries(
+    scene: &Scene,
+    surface_w: u32,
+    surface_h: u32,
+) -> Vec<(u64, wgpu::wgt::Rect<u32>)> {
+    use std::hash::{Hash, Hasher};
+
+    let capacity = scene.quads.len()
+        + scene.shadows.len()
+        + scene.underlines.len()
+        + scene.monochrome_sprites.len()
+        + scene.subpixel_sprites.len()
+        + scene.polychrome_sprites.len();
+    let mut entries = Vec::with_capacity(capacity);
+
+    let full = wgpu::wgt::Rect {
+        x: 0,
+        y: 0,
+        w: surface_w,
+        h: surface_h,
+    };
+
+    for quad in &scene.quads {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        0u8.hash(&mut h);
+        quad.order.hash(&mut h);
+        (quad.border_style as u32).hash(&mut h);
+        hash_bounds(&mut h, quad.bounds);
+        hash_bounds(&mut h, quad.content_mask.bounds);
+        hash_hsla(&mut h, quad.border_color);
+        hash_f32(&mut h, quad.corner_radii.top_left.0);
+        hash_f32(&mut h, quad.corner_radii.top_right.0);
+        hash_f32(&mut h, quad.corner_radii.bottom_right.0);
+        hash_f32(&mut h, quad.corner_radii.bottom_left.0);
+        hash_f32(&mut h, quad.border_widths.top.0);
+        hash_f32(&mut h, quad.border_widths.right.0);
+        hash_f32(&mut h, quad.border_widths.bottom.0);
+        hash_f32(&mut h, quad.border_widths.left.0);
+        quad.background.hash_value(&mut h);
+        let rect = clamp_damage_rect(
+            quad.bounds.left().0,
+            quad.bounds.top().0,
+            quad.bounds.right().0,
+            quad.bounds.bottom().0,
+            surface_w,
+            surface_h,
+        )
+        .unwrap_or(full);
+        entries.push((h.finish(), rect));
+    }
+
+    for shadow in &scene.shadows {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        1u8.hash(&mut h);
+        shadow.order.hash(&mut h);
+        hash_f32(&mut h, shadow.blur_radius.0);
+        hash_bounds(&mut h, shadow.bounds);
+        hash_corners(&mut h, shadow.corner_radii);
+        hash_bounds(&mut h, shadow.content_mask.bounds);
+        hash_hsla(&mut h, shadow.color);
+        hash_bounds(&mut h, shadow.shape_bounds);
+        hash_corners(&mut h, shadow.shape_corner_radii);
+        shadow.inset.as_bool().hash(&mut h);
+        shadow.cutout.as_bool().hash(&mut h);
+        let pad = shadow.blur_radius.0.max(0.0) * 2.0 + 1.0;
+        let rect = clamp_damage_rect(
+            shadow.bounds.left().0 - pad,
+            shadow.bounds.top().0 - pad,
+            shadow.bounds.right().0 + pad,
+            shadow.bounds.bottom().0 + pad,
+            surface_w,
+            surface_h,
+        )
+        .unwrap_or(full);
+        entries.push((h.finish(), rect));
+    }
+
+    for underline in &scene.underlines {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        2u8.hash(&mut h);
+        underline.order.hash(&mut h);
+        hash_bounds(&mut h, underline.bounds);
+        hash_bounds(&mut h, underline.content_mask.bounds);
+        hash_hsla(&mut h, underline.color);
+        hash_f32(&mut h, underline.thickness.0);
+        hash_f32(&mut h, underline.wave_thickness.0);
+        underline.wavy.as_bool().hash(&mut h);
+        let rect = clamp_damage_rect(
+            underline.bounds.left().0,
+            underline.bounds.top().0,
+            underline.bounds.right().0,
+            underline.bounds.bottom().0,
+            surface_w,
+            surface_h,
+        )
+        .unwrap_or(full);
+        entries.push((h.finish(), rect));
+    }
+
+    for sprite in &scene.monochrome_sprites {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        3u8.hash(&mut h);
+        sprite.order.hash(&mut h);
+        hash_bounds(&mut h, sprite.bounds);
+        hash_bounds(&mut h, sprite.content_mask.bounds);
+        hash_hsla(&mut h, sprite.color);
+        hash_tile(&mut h, &sprite.tile);
+        hash_transform(&mut h, sprite.transformation);
+        let rect = if sprite.transformation == gpui::TransformationMatrix::unit() {
+            clamp_damage_rect(
+                sprite.bounds.left().0,
+                sprite.bounds.top().0,
+                sprite.bounds.right().0,
+                sprite.bounds.bottom().0,
+                surface_w,
+                surface_h,
+            )
+            .unwrap_or(full)
+        } else {
+            full
+        };
+        entries.push((h.finish(), rect));
+    }
+
+    for sprite in &scene.subpixel_sprites {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        4u8.hash(&mut h);
+        sprite.order.hash(&mut h);
+        hash_bounds(&mut h, sprite.bounds);
+        hash_bounds(&mut h, sprite.content_mask.bounds);
+        hash_hsla(&mut h, sprite.color);
+        hash_tile(&mut h, &sprite.tile);
+        hash_transform(&mut h, sprite.transformation);
+        let rect = if sprite.transformation == gpui::TransformationMatrix::unit() {
+            clamp_damage_rect(
+                sprite.bounds.left().0,
+                sprite.bounds.top().0,
+                sprite.bounds.right().0,
+                sprite.bounds.bottom().0,
+                surface_w,
+                surface_h,
+            )
+            .unwrap_or(full)
+        } else {
+            full
+        };
+        entries.push((h.finish(), rect));
+    }
+
+    for sprite in &scene.polychrome_sprites {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        5u8.hash(&mut h);
+        sprite.order.hash(&mut h);
+        hash_bounds(&mut h, sprite.bounds);
+        hash_bounds(&mut h, sprite.content_mask.bounds);
+        hash_f32(&mut h, sprite.opacity);
+        sprite.grayscale.as_bool().hash(&mut h);
+        hash_corners(&mut h, sprite.corner_radii);
+        hash_tile(&mut h, &sprite.tile);
+        let rect = clamp_damage_rect(
+            sprite.bounds.left().0,
+            sprite.bounds.top().0,
+            sprite.bounds.right().0,
+            sprite.bounds.bottom().0,
+            surface_w,
+            surface_h,
+        )
+        .unwrap_or(full);
+        entries.push((h.finish(), rect));
+    }
+
+    entries
+}
+
+fn diff_damage_entries(
+    prev: &[(u64, wgpu::wgt::Rect<u32>)],
+    curr: &[(u64, wgpu::wgt::Rect<u32>)],
+    surface_w: u32,
+    surface_h: u32,
+) -> DamageUpdate {
+    let mut rects = Vec::new();
+    let shared = prev.len().min(curr.len());
+    for i in 0..shared {
+        if prev[i] != curr[i] {
+            rects.push(prev[i].1);
+            rects.push(curr[i].1);
+        }
+    }
+    for &(_, rect) in &prev[shared..] {
+        rects.push(rect);
+    }
+    for &(_, rect) in &curr[shared..] {
+        rects.push(rect);
+    }
+    if rects.is_empty() {
+        return DamageUpdate::Unchanged;
+    }
+    let packed = pack_damage_rects(rects, surface_w, surface_h);
+    if packed.is_empty() {
+        DamageUpdate::Full
+    } else {
+        DamageUpdate::Regions(packed)
+    }
 }
 
 /// The format of a surface's textures, and the format GPUI draws into them with.
@@ -735,6 +1145,7 @@ impl WgpuRenderer {
             observed_error_generation: 0,
             last_surface_error: None,
             needs_redraw: false,
+            damage_tracker: SceneDamageTracker::default(),
         })
     }
 }
@@ -1357,10 +1768,12 @@ impl WgpuRenderer {
                 // Textures must be destroyed before the surface can be reconfigured.
                 drop(frame);
                 surface.configure(&core.resources.device, &self.surface_config);
+                self.damage_tracker.reset();
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 surface.configure(&core.resources.device, &self.surface_config);
+                self.damage_tracker.reset();
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -1389,7 +1802,18 @@ impl WgpuRenderer {
             return false;
         }
 
-        core.resources.queue.present(frame);
+        match self.damage_tracker.compute(scene, size) {
+            DamageUpdate::Regions(damage_rects) => {
+                core.resources
+                    .queue
+                    .present_with_damage(frame, &damage_rects);
+            }
+            // Vulkan WSI has no distinct "no-op present" hint; both Unchanged
+            // and Full fall back to `queue.present(frame)`.
+            DamageUpdate::Unchanged | DamageUpdate::Full => {
+                core.resources.queue.present(frame);
+            }
+        }
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();
@@ -3602,6 +4026,78 @@ mod tests {
                 height: DevicePixels(512),
             }
         );
+    }
+
+    #[test]
+    fn test_wgpu_renderer_diff_damage_entries_small_change_and_fallback() {
+        let r1 = wgpu::wgt::Rect {
+            x: 10,
+            y: 10,
+            w: 20,
+            h: 10,
+        };
+        let r2 = wgpu::wgt::Rect {
+            x: 50,
+            y: 10,
+            w: 20,
+            h: 10,
+        };
+        let prev = vec![(1, r1), (2, r2)];
+        // Identical frame reports Unchanged rather than overloading empty Vec.
+        assert_eq!(
+            super::diff_damage_entries(&prev, &prev, 1000, 1000),
+            super::DamageUpdate::Unchanged
+        );
+        // Single changed primitive emits only its bounding rect.
+        let curr = vec![(1, r1), (99, r2)];
+        assert_eq!(
+            super::diff_damage_entries(&prev, &curr, 1000, 1000),
+            super::DamageUpdate::Regions(vec![r2])
+        );
+        // Huge change (>80% of surface) falls back explicitly to Full.
+        let huge = wgpu::wgt::Rect {
+            x: 0,
+            y: 0,
+            w: 950,
+            h: 900,
+        };
+        assert_eq!(
+            super::diff_damage_entries(&prev, &[(1, r1), (99, huge)], 1000, 1000),
+            super::DamageUpdate::Full
+        );
+    }
+
+    #[test]
+    fn test_wgpu_renderer_pack_damage_rects_disjoint_merge_and_cap() {
+        let rect = |x, y, w, h| wgpu::wgt::Rect { x, y, w, h };
+
+        // Opposite-corner updates stay disjoint instead of blowing up to full screen.
+        let cursor = rect(20, 800, 10, 20);
+        let clock = rect(2480, 12, 60, 20);
+        let packed = super::pack_damage_rects(vec![cursor, clock], 2560, 900);
+        assert_eq!(packed.len(), 2);
+        assert!(packed.contains(&cursor));
+        assert!(packed.contains(&clock));
+
+        // Overlapping/touching rectangles merge into one.
+        let a = rect(10, 10, 20, 10);
+        let b = rect(30, 10, 15, 10);
+        assert_eq!(
+            super::pack_damage_rects(vec![a, b], 500, 500),
+            vec![rect(10, 10, 35, 10)]
+        );
+
+        // Exactly one over MAX_DAMAGE_RECTS merges the minimum-wasted-area pair.
+        let mut nine: Vec<_> = (0..8).map(|i| rect(i * 100, 0, 10, 10)).collect();
+        nine.push(rect(12, 0, 10, 10)); // 2 px gap from index 0
+        let merged_once = super::pack_damage_rects(nine, 2000, 1000);
+        assert_eq!(merged_once.len(), super::MAX_DAMAGE_RECTS);
+        assert!(merged_once.contains(&rect(0, 0, 22, 10)));
+
+        // More than MAX_DAMAGE_RECTS caps output at MAX_DAMAGE_RECTS.
+        let many: Vec<_> = (0..12).map(|i| rect(i * 100, 0, 10, 10)).collect();
+        let capped = super::pack_damage_rects(many, 2000, 1000);
+        assert_eq!(capped.len(), super::MAX_DAMAGE_RECTS);
     }
 
     #[cfg(target_os = "linux")]

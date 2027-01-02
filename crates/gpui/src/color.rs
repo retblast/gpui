@@ -967,6 +967,25 @@ impl Background {
         }
     }
 
+    /// Feeds all fields that affect rendered output into `state`.
+    pub fn hash_value<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash as _;
+        (self.tag as u32).hash(state);
+        (self.color_space as u32).hash(state);
+        state.write_u32(canonical_float_bits(self.solid.h));
+        state.write_u32(canonical_float_bits(self.solid.s));
+        state.write_u32(canonical_float_bits(self.solid.l));
+        state.write_u32(canonical_float_bits(self.solid.a));
+        state.write_u32(canonical_float_bits(self.gradient_angle_or_pattern_height));
+        for stop in self.colors {
+            state.write_u32(canonical_float_bits(stop.color.h));
+            state.write_u32(canonical_float_bits(stop.color.s));
+            state.write_u32(canonical_float_bits(stop.color.l));
+            state.write_u32(canonical_float_bits(stop.color.a));
+            state.write_u32(canonical_float_bits(stop.percentage));
+        }
+    }
+
     /// Returns the solid color if this is a solid background, None otherwise.
     pub fn as_solid(&self) -> Option<Hsla> {
         if self.tag == BackgroundTag::Solid {
