@@ -263,6 +263,8 @@ pub use platform::layer_shell;
 pub use platform::{
     A11yCallbacks, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry, AtlasKey,
     Autocapitalize, BackdropTone, Capslock, ClipboardEntry, ClipboardItem, ClipboardReadError,
+    ElementInkCoverage, ElementInkHint, ElementInkHintPayload, ElementInkHintRequest,
+    ElementInkRequestAction,
     ClipboardString, CursorLightSpace, CursorStyle, CursorStyleIter, Decorations, DisplayChanges,
     DisplayEvent, DisplayId, DrawOutcome, DummyKeyboardMapper, FontData, FrameRequestSource,
     GenericFontFamily, GraphicalEnvironment, HeadlessAtlas, InputHandler, InvalidKeystrokeError,

@@ -40,6 +40,7 @@ use crate::linux::{
 use gpui::{
     AnyWindowHandle, BackdropTone, Bounds, Capslock, CompositorLayer, CompositorLayerSplit,
     CompositorRegion, CompositorRegionBatch, Corners, CursorLightSpace, Decorations, DevicePixels,
+    ElementInkCoverage, ElementInkHint, ElementInkHintRequest,
     ExternalDragPayload, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
     PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
     Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling,
@@ -76,6 +77,8 @@ pub(crate) struct Callbacks {
     button_layout_changed: Option<Box<dyn FnMut()>>,
     cursor_light_change: Option<Box<dyn FnMut(Option<Point<Pixels>>, CursorLightSpace)>>,
     backdrop_tone: Option<Box<dyn FnMut(BackdropTone)>>,
+    element_ink_hint: Option<Box<dyn FnMut(ElementInkHint)>>,
+    element_ink_coverage: Option<Box<dyn FnMut(ElementInkCoverage)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -145,6 +148,9 @@ pub(super) struct WaylandWindowState {
     cursor_light: Option<Point<Pixels>>,
     cursor_light_space: Option<CursorLightSpace>,
     backdrop_tones: FxHashMap<u32, BackdropTone>,
+    element_ink_hints: FxHashMap<u32, ElementInkHint>,
+    element_ink_request_revisions: FxHashMap<u32, u32>,
+    element_ink_coverage: Option<ElementInkCoverage>,
     buffer_scale: i32,
     title: String,
     app_id: Option<String>,
@@ -716,6 +722,9 @@ impl WaylandWindowState {
             cursor_light: None,
             cursor_light_space: None,
             backdrop_tones: FxHashMap::default(),
+            element_ink_hints: FxHashMap::default(),
+            element_ink_request_revisions: FxHashMap::default(),
+            element_ink_coverage: None,
             buffer_scale: 1,
             title: title.to_string(),
             app_id: options.app_id,
@@ -1681,6 +1690,41 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    pub(crate) fn set_element_ink_hint(&self, hint: ElementInkHint) {
+        {
+            let mut state = self.state.borrow_mut();
+            if let Some(&latest_revision) = state.element_ink_request_revisions.get(&hint.region_id)
+                && hint.revision < latest_revision
+            {
+                return;
+            }
+            if state.element_ink_hints.get(&hint.region_id) == Some(&hint) {
+                return;
+            }
+            state.element_ink_hints.insert(hint.region_id, hint);
+        }
+        let callback = self.callbacks.borrow_mut().element_ink_hint.take();
+        if let Some(mut fun) = callback {
+            fun(hint);
+            self.callbacks.borrow_mut().element_ink_hint = Some(fun);
+        }
+    }
+
+    pub(crate) fn set_element_ink_coverage(&self, coverage: ElementInkCoverage) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.element_ink_coverage == Some(coverage) {
+                return;
+            }
+            state.element_ink_coverage = Some(coverage);
+        }
+        let callback = self.callbacks.borrow_mut().element_ink_coverage.take();
+        if let Some(mut fun) = callback {
+            fun(coverage);
+            self.callbacks.borrow_mut().element_ink_coverage = Some(fun);
+        }
+    }
+
     fn update_ime_enabled(&self) {
         let mut state = self.state.borrow_mut();
         if !state.active {
@@ -2632,6 +2676,58 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().backdrop_tone = Some(callback);
     }
 
+    fn request_element_ink_hint(&self, request: ElementInkHintRequest) {
+        let action = request.action();
+        if action == gpui::ElementInkRequestAction::Ignore {
+            return;
+        }
+        let mut state = self.borrow_mut();
+        let Some(manager) = state.globals.material_manager.clone() else {
+            return;
+        };
+        if manager.version() < 8 {
+            return;
+        }
+        let latest = state
+            .element_ink_request_revisions
+            .entry(request.region_id)
+            .or_insert(0);
+        if request.revision < *latest {
+            return;
+        }
+        *latest = request.revision;
+        if action == gpui::ElementInkRequestAction::Cancel {
+            state.element_ink_hints.remove(&request.region_id);
+        }
+        let surface = state.surface.clone();
+        manager.request_element_ink_hint(
+            &surface,
+            request.region_id,
+            request.revision,
+            f64::from(f32::from(request.bounds.origin.x)),
+            f64::from(f32::from(request.bounds.origin.y)),
+            f64::from(f32::from(request.bounds.size.width)),
+            f64::from(f32::from(request.bounds.size.height)),
+            request.min_ratio_x100,
+        );
+    }
+
+    fn element_ink_hint(&self, region_id: u32) -> Option<ElementInkHint> {
+        self.borrow().element_ink_hints.get(&region_id).copied()
+    }
+
+    fn element_ink_coverage(&self) -> Option<ElementInkCoverage> {
+        self.borrow().element_ink_coverage
+    }
+
+    fn on_element_ink_hint(&self, callback: Box<dyn FnMut(ElementInkHint)>) {
+        self.0.callbacks.borrow_mut().element_ink_hint = Some(callback);
+    }
+
+    fn on_element_ink_coverage(&self, callback: Box<dyn FnMut(ElementInkCoverage)>) {
+        self.0.callbacks.borrow_mut().element_ink_coverage = Some(callback);
+    }
+
     fn is_subpixel_rendering_supported(&self) -> bool {
         let client = self.borrow().client.get_client();
         let state = client.borrow();
@@ -3503,5 +3599,20 @@ mod rounded_rect_tests {
         assert!(!super::should_defer_configure_ack(true, true));
         assert!(!super::should_defer_configure_ack(false, false));
         assert!(super::should_defer_configure_ack(false, true));
+    }
+
+    #[test]
+    fn test_element_ink_request_action_handles_valid_cancel_and_non_finite() {
+        let req = |x: f32, y: f32, w: f32, h: f32| gpui::ElementInkHintRequest {
+            region_id: 1,
+            revision: 1,
+            bounds: Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+            min_ratio_x100: 450,
+        };
+        assert_eq!(req(0.0, 0.0, 40.0, 20.0).action(), gpui::ElementInkRequestAction::Request);
+        assert_eq!(req(0.0, 0.0, 0.0, 20.0).action(), gpui::ElementInkRequestAction::Cancel);
+        assert_eq!(req(0.0, 0.0, -5.0, 20.0).action(), gpui::ElementInkRequestAction::Cancel);
+        assert_eq!(req(0.0, 0.0, f32::NAN, 20.0).action(), gpui::ElementInkRequestAction::Ignore);
+        assert_eq!(req(f32::INFINITY, 0.0, 40.0, 20.0).action(), gpui::ElementInkRequestAction::Ignore);
     }
 }

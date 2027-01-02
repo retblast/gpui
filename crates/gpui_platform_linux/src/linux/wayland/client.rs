@@ -85,7 +85,7 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
     display::{WaylandDisplay, refresh_interval_from_millihertz},
-    meniscus::{Event as MaterialEvent, MeniscusMaterialManagerV1},
+    meniscus::{ElementInkHintKind, Event as MaterialEvent, MeniscusMaterialManagerV1},
     window::WaylandWindowStatePtr,
 };
 
@@ -109,6 +109,7 @@ use crate::linux::{
 };
 use gpui::{
     AnyWindowHandle, BackdropTone, Bounds, Capslock, CursorLightSpace, CursorStyle, DevicePixels,
+    ElementInkCoverage, ElementInkHint, ElementInkHintPayload,
     ExternalDragPayload, FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
@@ -317,8 +318,8 @@ impl Globals {
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
             subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
-            // Accept v7 region_backdrop_tone while keeping the v1-v4 fallback paths.
-            material_manager: globals.bind(&qh, 1..=7, ()).ok(),
+            // Accept v8 per-element ink hints while keeping the v1-v7 paths.
+            material_manager: globals.bind(&qh, 1..=8, ()).ok(),
             kde_blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
@@ -1969,7 +1970,9 @@ impl Dispatch<MeniscusMaterialManagerV1, ()> for WaylandClientStatePtr {
             }
             MaterialEvent::SurfaceLocalCursorLight { ref surface, .. }
             | MaterialEvent::CursorLightLeave { ref surface }
-            | MaterialEvent::RegionBackdropTone { ref surface, .. } => {
+            | MaterialEvent::RegionBackdropTone { ref surface, .. }
+            | MaterialEvent::ElementInkHint { ref surface, .. }
+            | MaterialEvent::ElementInkCoverage { ref surface, .. } => {
                 let surface = surface.id();
                 let mut state = client.borrow_mut();
                 get_window(&mut state, &surface)
@@ -2012,6 +2015,50 @@ impl Dispatch<MeniscusMaterialManagerV1, ()> for WaylandClientStatePtr {
                     }
                     .clamped(),
                 );
+            }
+            MaterialEvent::ElementInkHint {
+                region_id,
+                revision,
+                kind,
+                darkest_rgb,
+                lightest_rgb,
+                safe_rgb,
+                min_ratio_x100,
+                ..
+            } => {
+                let payload = match kind {
+                    wayland_client::WEnum::Value(ElementInkHintKind::BackdropRange) => {
+                        ElementInkHintPayload::BackdropRange {
+                            darkest_rgb,
+                            lightest_rgb,
+                        }
+                    }
+                    wayland_client::WEnum::Value(ElementInkHintKind::SafeInk) => {
+                        ElementInkHintPayload::SafeInk {
+                            safe_rgb,
+                            min_ratio_x100,
+                        }
+                    }
+                    wayland_client::WEnum::Value(ElementInkHintKind::Insufficient)
+                    | wayland_client::WEnum::Unknown(_) => ElementInkHintPayload::Insufficient,
+                };
+                window.set_element_ink_hint(ElementInkHint {
+                    region_id,
+                    revision,
+                    payload,
+                });
+            }
+            MaterialEvent::ElementInkCoverage {
+                revision,
+                sampled_count,
+                requested_count,
+                ..
+            } => {
+                window.set_element_ink_coverage(ElementInkCoverage {
+                    revision,
+                    sampled_count,
+                    requested_count,
+                });
             }
         }
     }

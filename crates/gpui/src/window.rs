@@ -1389,6 +1389,10 @@ pub struct Window {
     pub(crate) cursor_light_observers: SingleSubscriberSet<AnyObserver>,
     backdrop_tones: HashMap<u32, gpui::BackdropTone>,
     pub(crate) backdrop_tone_observers: SingleSubscriberSet<AnyObserver>,
+    element_ink_hints: HashMap<u32, gpui::ElementInkHint>,
+    element_ink_request_revisions: HashMap<u32, u32>,
+    element_ink_coverage: Option<gpui::ElementInkCoverage>,
+    pub(crate) element_ink_hint_observers: SingleSubscriberSet<AnyObserver>,
     active: Rc<Cell<bool>>,
     visibility: WindowVisibility,
     pub(crate) visibility_observers:
@@ -2421,6 +2425,38 @@ impl Window {
                     .log_err();
             }
         }));
+        platform_window.on_element_ink_hint(Box::new({
+            let mut cx = cx.to_async();
+            move |hint| {
+                handle
+                    .update(&mut cx, |_, window, cx| {
+                        window.element_ink_hint_changed(hint, cx)
+                    })
+                    .with_context(|| {
+                        format!(
+                            "handling element ink hint change for window {:?}",
+                            handle.window_id()
+                        )
+                    })
+                    .log_err();
+            }
+        }));
+        platform_window.on_element_ink_coverage(Box::new({
+            let mut cx = cx.to_async();
+            move |coverage| {
+                handle
+                    .update(&mut cx, |_, window, cx| {
+                        window.element_ink_coverage_changed(coverage, cx)
+                    })
+                    .with_context(|| {
+                        format!(
+                            "handling element ink coverage change for window {:?}",
+                            handle.window_id()
+                        )
+                    })
+                    .log_err();
+            }
+        }));
         platform_window.on_active_status_change(Box::new({
             let mut cx = cx.to_async();
             move |active| {
@@ -2636,6 +2672,10 @@ impl Window {
             cursor_light_observers: SingleSubscriberSet::new(),
             backdrop_tones,
             backdrop_tone_observers: SingleSubscriberSet::new(),
+            element_ink_hints: HashMap::default(),
+            element_ink_request_revisions: HashMap::default(),
+            element_ink_coverage: None,
+            element_ink_hint_observers: SingleSubscriberSet::new(),
             active,
             visibility,
             visibility_observers: SingleSubscriberSet::new(),
@@ -3492,6 +3532,37 @@ impl Window {
         self.refresh();
     }
 
+    fn element_ink_hint_changed(&mut self, hint: gpui::ElementInkHint, cx: &mut App) {
+        if let Some(&latest_revision) = self.element_ink_request_revisions.get(&hint.region_id)
+            && hint.revision < latest_revision
+        {
+            return;
+        }
+        if self.element_ink_hints.get(&hint.region_id) == Some(&hint) {
+            return;
+        }
+        self.element_ink_hints.insert(hint.region_id, hint);
+        self.element_ink_hint_observers
+            .clone()
+            .retain(|callback| callback(self, cx));
+        self.refresh();
+    }
+
+    fn element_ink_coverage_changed(
+        &mut self,
+        coverage: gpui::ElementInkCoverage,
+        cx: &mut App,
+    ) {
+        if self.element_ink_coverage == Some(coverage) {
+            return;
+        }
+        self.element_ink_coverage = Some(coverage);
+        self.element_ink_hint_observers
+            .clone()
+            .retain(|callback| callback(self, cx));
+        self.refresh();
+    }
+
     /// Returns the appearance of the current window.
     pub fn appearance(&self) -> WindowAppearance {
         self.appearance
@@ -3768,6 +3839,52 @@ impl Window {
         mut callback: impl FnMut(&mut Window, &mut App) + 'static,
     ) -> Subscription {
         self.backdrop_tone_observers
+            .insert(Box::new(move |window, cx| {
+                callback(window, cx);
+                true
+            }))
+    }
+
+    /// Queues an on-demand per-element ink hint request (meniscus v8).
+    /// Non-positive finite bounds cancel any active request for
+    /// `request.region_id`; non-finite bounds are ignored.
+    pub fn request_element_ink_hint(&mut self, request: gpui::ElementInkHintRequest) {
+        let action = request.action();
+        if action == gpui::ElementInkRequestAction::Ignore {
+            return;
+        }
+        let latest = self
+            .element_ink_request_revisions
+            .entry(request.region_id)
+            .or_insert(0);
+        if request.revision < *latest {
+            return;
+        }
+        *latest = request.revision;
+        if action == gpui::ElementInkRequestAction::Cancel {
+            self.element_ink_hints.remove(&request.region_id);
+        }
+        self.platform_window.request_element_ink_hint(request);
+    }
+
+    /// Returns the latest per-element ink hint for `region_id`, when the
+    /// platform supplies one.
+    pub fn element_ink_hint(&self, region_id: u32) -> Option<gpui::ElementInkHint> {
+        self.element_ink_hints.get(&region_id).copied()
+    }
+
+    /// Returns the latest per-element ink coverage summary for this window.
+    pub fn element_ink_coverage(&self) -> Option<gpui::ElementInkCoverage> {
+        self.element_ink_coverage
+    }
+
+    /// Registers a callback invoked when a per-element ink hint or coverage
+    /// summary changes.
+    pub fn observe_element_ink_hint(
+        &self,
+        mut callback: impl FnMut(&mut Window, &mut App) + 'static,
+    ) -> Subscription {
+        self.element_ink_hint_observers
             .insert(Box::new(move |window, cx| {
                 callback(window, cx);
                 true

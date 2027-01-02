@@ -15,4 +15,6 @@ pub(super) mod protocol {
     wayland_scanner::generate_client_code!("protocols/meniscus-v1.xml");
 }
 
-pub(super) use protocol::meniscus_material_manager_v1::{Event, MeniscusMaterialManagerV1};
+pub(super) use protocol::meniscus_material_manager_v1::{
+    ElementInkHintKind, Event, MeniscusMaterialManagerV1,
+};

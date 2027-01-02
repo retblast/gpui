@@ -1393,6 +1393,93 @@ impl BackdropTone {
     }
 }
 
+/// Request for an on-demand per-element ink hint (meniscus v8
+/// `request_element_ink_hint`). Non-positive `bounds.size` cancels an
+/// active request for `region_id`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ElementInkHintRequest {
+    /// Stable element or managed region identifier.
+    pub region_id: u32,
+    /// Monotonic client revision echoed back by the compositor.
+    pub revision: u32,
+    /// Surface-local logical pixel bounds.
+    pub bounds: Bounds<Pixels>,
+    /// Required contrast ratio scaled by 100 (for example `450` for 4.5:1).
+    pub min_ratio_x100: u32,
+}
+
+/// Classification of an [`ElementInkHintRequest`] bounds rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElementInkRequestAction {
+    /// Forward the request to the compositor.
+    Request,
+    /// Cancel any active request for the region (finite non-positive size).
+    Cancel,
+    /// Ignore invalid non-finite coordinates or dimensions (`NaN` / `inf`).
+    Ignore,
+}
+
+impl ElementInkHintRequest {
+    /// Classifies `self.bounds` as [`ElementInkRequestAction::Request`],
+    /// [`ElementInkRequestAction::Cancel`], or [`ElementInkRequestAction::Ignore`].
+    pub fn action(&self) -> ElementInkRequestAction {
+        let x = f32::from(self.bounds.origin.x);
+        let y = f32::from(self.bounds.origin.y);
+        let w = f32::from(self.bounds.size.width);
+        let h = f32::from(self.bounds.size.height);
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+            ElementInkRequestAction::Ignore
+        } else if w > 0.0 && h > 0.0 {
+            ElementInkRequestAction::Request
+        } else {
+            ElementInkRequestAction::Cancel
+        }
+    }
+}
+
+/// Payload kind returned by meniscus v8 `element_ink_hint`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElementInkHintPayload {
+    /// Packed opaque sRGB `0x00RRGGBB` darkest and lightest backdrop colors.
+    BackdropRange {
+        /// Darkest effective opaque sRGB value (`0x00RRGGBB`).
+        darkest_rgb: u32,
+        /// Lightest effective opaque sRGB value (`0x00RRGGBB`).
+        lightest_rgb: u32,
+    },
+    /// Packed opaque sRGB `0x00RRGGBB` safe ink meeting `min_ratio_x100`.
+    SafeInk {
+        /// Safe opaque sRGB ink value (`0x00RRGGBB`).
+        safe_rgb: u32,
+        /// Guaranteed contrast ratio scaled by 100.
+        min_ratio_x100: u32,
+    },
+    /// Explicit insufficient-evidence state (never an opaque fallback).
+    Insufficient,
+}
+
+/// Per-element ink hint reply (meniscus v8 `element_ink_hint` event).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElementInkHint {
+    /// Stable element or managed region identifier.
+    pub region_id: u32,
+    /// Client request revision echoed by the compositor.
+    pub revision: u32,
+    /// Typed reply payload.
+    pub payload: ElementInkHintPayload,
+}
+
+/// Surface partial-coverage summary (meniscus v8 `element_ink_coverage` event).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElementInkCoverage {
+    /// Client revision corresponding to the sampling pass.
+    pub revision: u32,
+    /// Number of active fine-sample requests covered.
+    pub sampled_count: u32,
+    /// Total active fine-sample requests for the surface.
+    pub requested_count: u32,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     // region: Shared
@@ -1518,6 +1605,26 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Registers the callback invoked when a managed region's backdrop
     /// tone changes.
     fn on_backdrop_tone(&self, _callback: Box<dyn FnMut(BackdropTone)>) {}
+
+    /// Queues an on-demand per-element ink hint request (meniscus v8).
+    /// Requests are double-buffered with the next surface commit.
+    fn request_element_ink_hint(&self, _request: ElementInkHintRequest) {}
+
+    /// Returns the latest per-element ink hint for `region_id`, if any.
+    fn element_ink_hint(&self, _region_id: u32) -> Option<ElementInkHint> {
+        None
+    }
+
+    /// Returns the latest per-element ink coverage summary for the surface.
+    fn element_ink_coverage(&self) -> Option<ElementInkCoverage> {
+        None
+    }
+
+    /// Registers the callback invoked when a per-element ink hint arrives.
+    fn on_element_ink_hint(&self, _callback: Box<dyn FnMut(ElementInkHint)>) {}
+
+    /// Registers the callback invoked when an ink coverage summary arrives.
+    fn on_element_ink_coverage(&self, _callback: Box<dyn FnMut(ElementInkCoverage)>) {}
 
     fn get_title(&self) -> String {
         String::new()
