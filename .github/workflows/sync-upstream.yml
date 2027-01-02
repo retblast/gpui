@@ -30,7 +30,7 @@ jobs:
 
       - name: Fast-forward mirror main branch
         run: |
-          git checkout main
+          git checkout -B main origin/main
           git merge --ff-only upstream/main
           git push origin main
 
