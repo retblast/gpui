@@ -361,7 +361,10 @@ fn dmabuf_format_to_wgpu(format: gpui::DmabufFormat) -> wgpu::TextureFormat {
 }
 
 #[cfg(target_os = "linux")]
-fn dmabuf_modifier_allowed(modifier: u64, supported_modifiers: &[u64]) -> Result<(), WgpuDmabufError> {
+fn dmabuf_modifier_allowed(
+    modifier: u64,
+    supported_modifiers: &[u64],
+) -> Result<(), WgpuDmabufError> {
     if modifier == DRM_FORMAT_MOD_INVALID || modifier == u64::MAX {
         return Err(WgpuDmabufError::UnsupportedFormatOrModifier(
             "DRM_FORMAT_MOD_INVALID".to_owned(),
@@ -498,12 +501,13 @@ impl WgpuAtlas {
             // and `insert_dmabuf` runs on the render thread with no concurrent
             // queue submission on `queue`. Timeout is 0 ns so the render
             // thread never blocks waiting on a stalled producer.
-            let signaled = unsafe {
-                queue.wait_sync_fd(fence_fd.0, Some(DMABUF_SYNC_WAIT_TIMEOUT_NS))
-            }
-            .map_err(|e| {
-                WgpuDmabufError::ImportFailed(format!("failed to wait on dma-buf sync fence: {e}"))
-            })?;
+            let signaled =
+                unsafe { queue.wait_sync_fd(fence_fd.0, Some(DMABUF_SYNC_WAIT_TIMEOUT_NS)) }
+                    .map_err(|e| {
+                        WgpuDmabufError::ImportFailed(format!(
+                            "failed to wait on dma-buf sync fence: {e}"
+                        ))
+                    })?;
             if !signaled {
                 return Err(WgpuDmabufError::FenceNotSignaled);
             }
@@ -1534,7 +1538,9 @@ mod tests {
             dmabuf_modifier_allowed(0x0100_0000_0000_0002, &[]),
             Err(WgpuDmabufError::UnsupportedFormatOrModifier(_))
         ));
-        assert!(dmabuf_modifier_allowed(0x0100_0000_0000_0002, &[0, 0x0100_0000_0000_0002]).is_ok());
+        assert!(
+            dmabuf_modifier_allowed(0x0100_0000_0000_0002, &[0, 0x0100_0000_0000_0002]).is_ok()
+        );
         assert!(matches!(
             dmabuf_modifier_allowed(0x0100_0000_0000_0009, &[0, 0x0100_0000_0000_0002]),
             Err(WgpuDmabufError::UnsupportedFormatOrModifier(_))

@@ -109,13 +109,12 @@ use crate::linux::{
 };
 use gpui::{
     AnyWindowHandle, BackdropTone, Bounds, Capslock, CursorLightSpace, CursorStyle, DevicePixels,
-    ElementInkCoverage, ElementInkHint, ElementInkHintPayload,
-    ExternalDragPayload, FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
-    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
-    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow,
-    Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, TouchPhase,
-    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
+    ElementInkCoverage, ElementInkHint, ElementInkHintPayload, ExternalDragPayload, FileDragPaths,
+    FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent, KeyUpEvent, Keystroke,
+    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay, PlatformFrameSignal, PlatformInput,
+    PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta, ScrollEvent, ScrollSource,
+    SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{

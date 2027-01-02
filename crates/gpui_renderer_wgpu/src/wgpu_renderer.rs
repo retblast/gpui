@@ -1150,7 +1150,10 @@ impl WgpuRenderer {
     }
 }
 
-fn projective_draw_load_op(needs_clear: &mut bool, clear: wgpu::Color) -> wgpu::LoadOp<wgpu::Color> {
+fn projective_draw_load_op(
+    needs_clear: &mut bool,
+    clear: wgpu::Color,
+) -> wgpu::LoadOp<wgpu::Color> {
     if std::mem::take(needs_clear) {
         wgpu::LoadOp::Clear(clear)
     } else {
@@ -2129,13 +2132,7 @@ impl WgpuRendererCore {
                     // writes `globals_buffer` and `instance_buffer` at offset 0.
                     self.flush_projective_encoder(pending_encoder);
                     let load_op = projective_draw_load_op(&mut needs_clear, clear);
-                    self.record_frame(
-                        scene,
-                        target,
-                        region,
-                        load_op,
-                        queries.as_deref_mut(),
-                    )?;
+                    self.record_frame(scene, target, region, load_op, queries.as_deref_mut())?;
                 }
                 ProjectivePass::Composite(layer, children) => {
                     if layer.source.is_empty() {
@@ -3991,13 +3988,15 @@ mod tests {
 
     #[test]
     fn test_wgpu_renderer_projective_target_bucket_size() {
-        let bucket = |w, h, max| super::projective_target_bucket_size(
-            Size {
-                width: DevicePixels(w),
-                height: DevicePixels(h),
-            },
-            max,
-        );
+        let bucket = |w, h, max| {
+            super::projective_target_bucket_size(
+                Size {
+                    width: DevicePixels(w),
+                    height: DevicePixels(h),
+                },
+                max,
+            )
+        };
         assert_eq!(
             bucket(12, 20, 4096),
             Size {

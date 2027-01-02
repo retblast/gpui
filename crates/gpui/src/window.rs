@@ -3548,11 +3548,7 @@ impl Window {
         self.refresh();
     }
 
-    fn element_ink_coverage_changed(
-        &mut self,
-        coverage: gpui::ElementInkCoverage,
-        cx: &mut App,
-    ) {
+    fn element_ink_coverage_changed(&mut self, coverage: gpui::ElementInkCoverage, cx: &mut App) {
         if self.element_ink_coverage == Some(coverage) {
             return;
         }

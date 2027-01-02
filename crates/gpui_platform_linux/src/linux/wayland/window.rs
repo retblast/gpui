@@ -40,12 +40,12 @@ use crate::linux::{
 use gpui::{
     AnyWindowHandle, BackdropTone, Bounds, Capslock, CompositorLayer, CompositorLayerSplit,
     CompositorRegion, CompositorRegionBatch, Corners, CursorLightSpace, Decorations, DevicePixels,
-    ElementInkCoverage, ElementInkHint, ElementInkHintRequest,
-    ExternalDragPayload, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
-    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility,
+    ElementInkCoverage, ElementInkHint, ElementInkHintRequest, ExternalDragPayload,
+    FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
+    WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     normalize_compositor_regions,
     popup::PopupOptions,
@@ -3498,11 +3498,7 @@ fn take_pending_configure_ack(
     pending: &mut Option<PendingConfigureAck>,
     drawing_base: bool,
 ) -> Option<PendingConfigureAck> {
-    if drawing_base {
-        pending.take()
-    } else {
-        None
-    }
+    if drawing_base { pending.take() } else { None }
 }
 
 #[cfg(test)]
@@ -3609,10 +3605,25 @@ mod rounded_rect_tests {
             bounds: Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
             min_ratio_x100: 450,
         };
-        assert_eq!(req(0.0, 0.0, 40.0, 20.0).action(), gpui::ElementInkRequestAction::Request);
-        assert_eq!(req(0.0, 0.0, 0.0, 20.0).action(), gpui::ElementInkRequestAction::Cancel);
-        assert_eq!(req(0.0, 0.0, -5.0, 20.0).action(), gpui::ElementInkRequestAction::Cancel);
-        assert_eq!(req(0.0, 0.0, f32::NAN, 20.0).action(), gpui::ElementInkRequestAction::Ignore);
-        assert_eq!(req(f32::INFINITY, 0.0, 40.0, 20.0).action(), gpui::ElementInkRequestAction::Ignore);
+        assert_eq!(
+            req(0.0, 0.0, 40.0, 20.0).action(),
+            gpui::ElementInkRequestAction::Request
+        );
+        assert_eq!(
+            req(0.0, 0.0, 0.0, 20.0).action(),
+            gpui::ElementInkRequestAction::Cancel
+        );
+        assert_eq!(
+            req(0.0, 0.0, -5.0, 20.0).action(),
+            gpui::ElementInkRequestAction::Cancel
+        );
+        assert_eq!(
+            req(0.0, 0.0, f32::NAN, 20.0).action(),
+            gpui::ElementInkRequestAction::Ignore
+        );
+        assert_eq!(
+            req(f32::INFINITY, 0.0, 40.0, 20.0).action(),
+            gpui::ElementInkRequestAction::Ignore
+        );
     }
 }
