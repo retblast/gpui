@@ -437,7 +437,7 @@ impl RenderImage {
                 return Err(DmabufImportError::NoPlanes);
             }
             // DRM_FORMAT_MOD_INVALID: the producer did not report a modifier.
-            if image.modifier == u64::MAX {
+            if image.modifier == 0x00ff_ffff_ffff_ffff || image.modifier == u64::MAX {
                 return Err(DmabufImportError::InvalidModifier);
             }
             let min_stride = image
@@ -579,7 +579,7 @@ mod tests {
             2,
             DmabufFormat::Xrgb8888,
             16,
-            0x30313000_30303000, // DRM_FORMAT_MOD_LINEAR
+            0, // DRM_FORMAT_MOD_LINEAR
             None,
         );
         let render = RenderImage::from_dmabuf(image).unwrap();

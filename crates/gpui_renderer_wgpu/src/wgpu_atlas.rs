@@ -102,6 +102,8 @@ pub enum WgpuDmabufError {
     UnsupportedFormatOrModifier(String),
     #[error("the installed wgpu version has no public DMA-BUF import entry point")]
     UnsupportedBackend,
+    #[error("DMA-BUF sync fence is not signaled yet")]
+    FenceNotSignaled,
     #[error("DMA-BUF import failed: {0}")]
     ImportFailed(String),
 }
@@ -140,16 +142,62 @@ impl DmabufImporter for NoDmabufImporter {
     }
 }
 
-/// Imports DMA-BUF images through `wgpu::Device::create_texture_from_dmabuf`,
-/// exposed by the wgpu fork at `retblast/wgpu`.
+/// Imports DMA-BUF images through `wgpu::Device::create_texture_from_dmabuf`
+/// (single-plane) and `create_texture_from_dmabuf_planes` (multi-plane
+/// sharing one buffer fd), exposed by the wgpu fork at `retblast/wgpu`.
 ///
-/// The importer duplicates each plane fd before handing it to wgpu; wgpu
+/// The importer duplicates the buffer fd before handing it to wgpu; wgpu
 /// takes ownership of the duplicate and closes it after import. The caller's
 /// original fds are untouched.
-///
-/// Only single-plane, linear-modifier images are supported; multi-plane and
-/// tiled-modifier images are rejected with a typed error.
 pub struct WgpuDmabufImporter;
+
+/// Standard DRM linear format modifier (`DRM_FORMAT_MOD_LINEAR`).
+#[cfg(target_os = "linux")]
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+
+/// Standard DRM invalid format modifier (`DRM_FORMAT_MOD_INVALID`).
+#[cfg(target_os = "linux")]
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+/// Maximum DMA-BUF planes supported by `wgpu-core`.
+#[cfg(unix)]
+const MAX_DMABUF_PLANES: usize = 4;
+
+/// Non-blocking poll timeout (`0 ns`) so the render thread never stalls
+/// waiting for a slow producer sync-file fence.
+#[cfg(target_os = "linux")]
+const DMABUF_SYNC_WAIT_TIMEOUT_NS: u64 = 0;
+
+#[cfg(unix)]
+fn planes_share_single_fd(planes: &[gpui::DmabufPlane]) -> Result<bool, WgpuDmabufError> {
+    use std::os::unix::io::AsRawFd;
+
+    let Some(first) = planes.first() else {
+        return Err(WgpuDmabufError::NoPlanes);
+    };
+    let stat_fd = |raw: i32| -> Result<(u64, u64), WgpuDmabufError> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `raw` is a borrowed live fd from `DmabufPlane`, and
+        // `stat` is a valid out-pointer initialized on success.
+        let rc = unsafe { libc::fstat(raw, stat.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(WgpuDmabufError::ImportFailed(format!(
+                "fstat failed on dma-buf plane fd: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: `fstat` succeeded, so `stat` is initialized.
+        let stat = unsafe { stat.assume_init() };
+        Ok((stat.st_dev, stat.st_ino))
+    };
+    let first_id = stat_fd(first.fd.0.as_raw_fd())?;
+    for plane in &planes[1..] {
+        if stat_fd(plane.fd.0.as_raw_fd())? != first_id {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 #[cfg(unix)]
 impl DmabufImporter for WgpuDmabufImporter {
@@ -161,7 +209,10 @@ impl DmabufImporter for WgpuDmabufImporter {
         device: &wgpu::Device,
         image: &gpui::DmabufImage,
     ) -> Result<wgpu::Texture, WgpuDmabufError> {
-        if image.planes.len() != 1 {
+        if image.planes.is_empty() {
+            return Err(WgpuDmabufError::NoPlanes);
+        }
+        if image.planes.len() > MAX_DMABUF_PLANES {
             return Err(WgpuDmabufError::MultiPlaneUnsupported);
         }
         let plane = &image.planes[0];
@@ -195,21 +246,46 @@ impl DmabufImporter for WgpuDmabufImporter {
             texture_binding_view_dimension: None,
         };
 
-        // SAFETY:
-        // - `fd` is a dup'd DMA-BUF file descriptor; wgpu takes ownership.
-        // - `desc` describes the image's dimensions, format, and usage.
-        // - `drm_modifier`, `stride`, and `offset` come from the producer's
-        //   dmabuf feedback and match the buffer layout.
-        unsafe {
-            device.create_texture_from_dmabuf(
-                fd.0,
-                &desc,
-                image.modifier,
-                plane.stride as u64,
-                plane.offset,
-            )
+        if image.planes.len() == 1 {
+            // SAFETY:
+            // - `fd` is a dup'd DMA-BUF file descriptor; wgpu takes ownership.
+            // - `desc` describes the image's dimensions, format, and usage.
+            // - `drm_modifier`, `stride`, and `offset` come from the producer's
+            //   dmabuf feedback and match the buffer layout.
+            unsafe {
+                device.create_texture_from_dmabuf(
+                    fd.0,
+                    &desc,
+                    image.modifier,
+                    plane.stride as u64,
+                    plane.offset,
+                )
+            }
+            .map_err(|e| WgpuDmabufError::ImportFailed(format!("failed to import dma-buf: {e}")))
+        } else {
+            if !planes_share_single_fd(&image.planes)? {
+                return Err(WgpuDmabufError::MultiPlaneUnsupported);
+            }
+            let planes: Vec<wgpu::wgc::device::DmabufPlane> = image
+                .planes
+                .iter()
+                .map(|p| wgpu::wgc::device::DmabufPlane {
+                    offset: p.offset,
+                    stride: p.stride as u64,
+                })
+                .collect();
+            // SAFETY:
+            // - `fd` is a dup'd DMA-BUF file descriptor shared by all planes;
+            //   wgpu takes ownership.
+            // - `desc` describes the image's dimensions, format, and usage.
+            // - `drm_modifier` and per-plane layouts match the producer buffer.
+            unsafe {
+                device.create_texture_from_dmabuf_planes(fd.0, &desc, image.modifier, &planes)
+            }
+            .map_err(|e| {
+                WgpuDmabufError::ImportFailed(format!("failed to import multi-plane dma-buf: {e}"))
+            })
         }
-        .map_err(|e| WgpuDmabufError::ImportFailed(format!("failed to import dma-buf: {e}")))
     }
 }
 
@@ -238,6 +314,8 @@ pub struct DmabufTextureInfo {
 
 struct DmabufTextureStore {
     textures: FxHashMap<gpui::ImageId, (wgpu::Texture, DmabufTextureInfo)>,
+    #[cfg(target_os = "linux")]
+    supported_modifiers: FxHashMap<wgpu::TextureFormat, Vec<u64>>,
     next_generation: u64,
 }
 
@@ -282,10 +360,38 @@ fn dmabuf_format_to_wgpu(format: gpui::DmabufFormat) -> wgpu::TextureFormat {
     }
 }
 
-fn validate_dmabuf(image: &gpui::DmabufImage) -> Result<wgpu::TextureFormat, WgpuDmabufError> {
+#[cfg(target_os = "linux")]
+fn dmabuf_modifier_allowed(modifier: u64, supported_modifiers: &[u64]) -> Result<(), WgpuDmabufError> {
+    if modifier == DRM_FORMAT_MOD_INVALID || modifier == u64::MAX {
+        return Err(WgpuDmabufError::UnsupportedFormatOrModifier(
+            "DRM_FORMAT_MOD_INVALID".to_owned(),
+        ));
+    }
+    if supported_modifiers.is_empty() {
+        if modifier == DRM_FORMAT_MOD_LINEAR {
+            return Ok(());
+        }
+        return Err(WgpuDmabufError::UnsupportedFormatOrModifier(format!(
+            "modifier {modifier:#x} not negotiated as linear"
+        )));
+    }
+    if supported_modifiers.contains(&modifier) {
+        Ok(())
+    } else {
+        Err(WgpuDmabufError::UnsupportedFormatOrModifier(format!(
+            "modifier {modifier:#x} is not supported by the GPU"
+        )))
+    }
+}
+
+fn validate_dmabuf(
+    image: &gpui::DmabufImage,
+    device: &wgpu::Device,
+    #[cfg(target_os = "linux")] modifier_cache: &mut FxHashMap<wgpu::TextureFormat, Vec<u64>>,
+) -> Result<wgpu::TextureFormat, WgpuDmabufError> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = image;
+        let _ = (image, device);
         return Err(WgpuDmabufError::UnsupportedPlatform);
     }
     #[cfg(target_os = "linux")]
@@ -296,25 +402,15 @@ fn validate_dmabuf(image: &gpui::DmabufImage) -> Result<wgpu::TextureFormat, Wgp
         if image.planes.is_empty() {
             return Err(WgpuDmabufError::NoPlanes);
         }
-        if image.planes.len() != 1 {
+        if image.planes.len() > MAX_DMABUF_PLANES {
             return Err(WgpuDmabufError::MultiPlaneUnsupported);
         }
-        if image.modifier == u64::MAX {
-            return Err(WgpuDmabufError::UnsupportedFormatOrModifier(
-                "DRM_FORMAT_MOD_INVALID".to_owned(),
-            ));
-        }
-        // Only the linear modifier is accepted unconditionally; tiled
-        // modifiers need device-specific feedback, which this store does
-        // not have. Callers must negotiate modifiers via
-        // zwp_linux_dmabuf_feedback_v1 before constructing the image.
-        if image.modifier != 0x30313000_30303000 {
-            return Err(WgpuDmabufError::UnsupportedFormatOrModifier(format!(
-                "modifier {:#x} not negotiated as linear",
-                image.modifier
-            )));
-        }
-        Ok(dmabuf_format_to_wgpu(image.format))
+        let format = dmabuf_format_to_wgpu(image.format);
+        let supported = modifier_cache
+            .entry(format)
+            .or_insert_with(|| device.query_dmabuf_format_modifiers(format));
+        dmabuf_modifier_allowed(image.modifier, supported)?;
+        Ok(format)
     }
 }
 
@@ -344,6 +440,8 @@ impl WgpuAtlas {
             glyphs_invalidated,
             dmabuf: RefCell::new(DmabufTextureStore {
                 textures: FxHashMap::default(),
+                #[cfg(target_os = "linux")]
+                supported_modifiers: FxHashMap::default(),
                 next_generation: 0,
             }),
             dmabuf_importer: RefCell::new(Arc::new(NoDmabufImporter)),
@@ -380,9 +478,40 @@ impl WgpuAtlas {
         image_id: gpui::ImageId,
         image: &gpui::DmabufImage,
     ) -> Result<DmabufTextureInfo, WgpuDmabufError> {
-        let format = validate_dmabuf(image)?;
+        let (device, queue) = {
+            let state = self.state.borrow();
+            (state.backend.device.clone(), state.backend.queue.clone())
+        };
+        #[cfg(target_os = "linux")]
+        let format = {
+            let mut store = self.dmabuf.borrow_mut();
+            validate_dmabuf(image, &device, &mut store.supported_modifiers)?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let format = validate_dmabuf(image, &device)?;
+        #[cfg(target_os = "linux")]
+        if let Some(fence) = &image.fence {
+            let fence_fd = fence.try_clone().map_err(|e| {
+                WgpuDmabufError::ImportFailed(format!("failed to dup dma-buf sync fence: {e}"))
+            })?;
+            // SAFETY: `fence_fd` is a fresh dup of the caller's sync_file fd,
+            // and `insert_dmabuf` runs on the render thread with no concurrent
+            // queue submission on `queue`. Timeout is 0 ns so the render
+            // thread never blocks waiting on a stalled producer.
+            let signaled = unsafe {
+                queue.wait_sync_fd(fence_fd.0, Some(DMABUF_SYNC_WAIT_TIMEOUT_NS))
+            }
+            .map_err(|e| {
+                WgpuDmabufError::ImportFailed(format!("failed to wait on dma-buf sync fence: {e}"))
+            })?;
+            if !signaled {
+                return Err(WgpuDmabufError::FenceNotSignaled);
+            }
+        }
+        let _ = queue;
         let importer = self.dmabuf_importer.borrow();
-        let texture = importer.import(&self.state.borrow().backend.device, image)?;
+        let texture = importer.import(&device, image)?;
+        drop(importer);
         Ok(self.dmabuf.borrow_mut().insert(
             image_id,
             texture,
@@ -1392,9 +1521,97 @@ mod tests {
             2,
             gpui::DmabufFormat::Xrgb8888,
             16,
-            0x30313000_30303000,
+            DRM_FORMAT_MOD_LINEAR,
             None,
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_wgpu_atlas_dmabuf_modifier_allowed() {
+        assert!(dmabuf_modifier_allowed(DRM_FORMAT_MOD_LINEAR, &[]).is_ok());
+        assert!(matches!(
+            dmabuf_modifier_allowed(0x0100_0000_0000_0002, &[]),
+            Err(WgpuDmabufError::UnsupportedFormatOrModifier(_))
+        ));
+        assert!(dmabuf_modifier_allowed(0x0100_0000_0000_0002, &[0, 0x0100_0000_0000_0002]).is_ok());
+        assert!(matches!(
+            dmabuf_modifier_allowed(0x0100_0000_0000_0009, &[0, 0x0100_0000_0000_0002]),
+            Err(WgpuDmabufError::UnsupportedFormatOrModifier(_))
+        ));
+        assert!(matches!(
+            dmabuf_modifier_allowed(DRM_FORMAT_MOD_INVALID, &[0]),
+            Err(WgpuDmabufError::UnsupportedFormatOrModifier(_))
+        ));
+        assert!(matches!(
+            dmabuf_modifier_allowed(u64::MAX, &[0]),
+            Err(WgpuDmabufError::UnsupportedFormatOrModifier(_))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_wgpu_atlas_planes_share_single_fd_and_plane_limit() -> anyhow::Result<()> {
+        use std::os::unix::io::FromRawFd;
+        let open_path = |path: &std::ffi::CStr| -> gpui::DmabufFd {
+            // SAFETY: libc::open returns a valid fd on success, asserted below.
+            let raw = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
+            assert!(raw >= 0);
+            gpui::DmabufFd::new(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(raw) })
+        };
+        let fd_a = open_path(c"/dev/null");
+        let fd_a_dup = fd_a.try_clone()?;
+        let fd_b = open_path(c"/dev/zero");
+        let same = vec![
+            gpui::DmabufPlane {
+                fd: fd_a,
+                stride: 16,
+                offset: 0,
+            },
+            gpui::DmabufPlane {
+                fd: fd_a_dup,
+                stride: 16,
+                offset: 32,
+            },
+        ];
+        assert!(planes_share_single_fd(&same)?);
+
+        let distinct = vec![
+            gpui::DmabufPlane {
+                fd: open_path(c"/dev/null"),
+                stride: 16,
+                offset: 0,
+            },
+            gpui::DmabufPlane {
+                fd: fd_b,
+                stride: 16,
+                offset: 0,
+            },
+        ];
+        assert!(!planes_share_single_fd(&distinct)?);
+
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let too_many_planes: Vec<_> = (0..5)
+            .map(|_| gpui::DmabufPlane {
+                fd: open_path(c"/dev/null"),
+                stride: 16,
+                offset: 0,
+            })
+            .collect();
+        let image = gpui::DmabufImage {
+            width: 4,
+            height: 2,
+            format: gpui::DmabufFormat::Xrgb8888,
+            planes: too_many_planes,
+            modifier: DRM_FORMAT_MOD_LINEAR,
+            fence: None,
+        };
+        assert!(matches!(
+            atlas.insert_dmabuf(ImageId(7), &image),
+            Err(WgpuDmabufError::MultiPlaneUnsupported)
+        ));
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
