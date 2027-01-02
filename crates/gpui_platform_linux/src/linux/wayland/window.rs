@@ -177,6 +177,7 @@ pub(super) struct WaylandWindowState {
     presentation: PresentationState,
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
+    pending_configure_ack: Option<PendingConfigureAck>,
     resize_throttle: bool,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
@@ -736,6 +737,7 @@ impl WaylandWindowState {
             tiling: Tiling::default(),
             window_bounds: bounds,
             in_progress_configure: None,
+            pending_configure_ack: None,
             resize_throttle: false,
             client,
             appearance,
@@ -1331,6 +1333,17 @@ impl WaylandWindow {
         let Some(renderer) = state.renderer.as_mut() else {
             return gpui::DrawOutcome::Presented;
         };
+        // Wayland requires ack_configure before the wl_surface.commit that
+        // occurs inside renderer.draw; device_lost was checked above.
+        if let Some(pending) = take_pending_configure_ack(&mut state.pending_configure_ack, true) {
+            state.surface_state.ack_configure(pending.serial);
+            state.surface_state.set_geometry(
+                pending.geometry.origin.x,
+                pending.geometry.origin.y,
+                pending.geometry.size.width,
+                pending.geometry.size.height,
+            );
+        }
         let presented = renderer.draw(base);
         state.last_committed_revisions[CompositorLayer::Base.index()] = Some(base.revision());
         if presented {
@@ -1766,11 +1779,43 @@ impl WaylandWindowStatePtr {
                             self.callbacks.borrow_mut().moved = Some(fun);
                         }
                     }
+                    let mut state = self.state.borrow_mut();
+                    let window_geometry = inset_by_tiling(
+                        state.bounds.map_origin(|_| px(0.0)),
+                        state.inset(),
+                        state.tiling,
+                    )
+                    .map(|v| f32::from(v) as i32)
+                    .map_size(|v| if v <= 0 { 1 } else { v });
+
+                    let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
+                    if should_defer_configure_ack(initial_configure, resized) {
+                        // Defer ack_configure + set_geometry until draw_with_overlay
+                        // presents a frame rendered for the new size so the compositor
+                        // keeps the previous committed buffer intact.
+                        state.pending_configure_ack = Some(PendingConfigureAck {
+                            serial,
+                            geometry: window_geometry,
+                        });
+                    } else {
+                        state.pending_configure_ack = None;
+                        state.surface_state.ack_configure(serial);
+                        state.surface_state.set_geometry(
+                            window_geometry.origin.x,
+                            window_geometry.origin.y,
+                            window_geometry.size.width,
+                            window_geometry.size.height,
+                        );
+                    }
+
+                    update_window(state);
+                    if initial_configure {
+                        self.frame(None, FrameRequestSource::NativeCallback);
+                    }
+                    return;
                 }
             }
-            let state = self.state.borrow_mut();
-            state.surface_state.ack_configure(serial);
-
+            let mut state = self.state.borrow_mut();
             let window_geometry = inset_by_tiling(
                 state.bounds.map_origin(|_| px(0.0)),
                 state.inset(),
@@ -1779,6 +1824,9 @@ impl WaylandWindowStatePtr {
             .map(|v| f32::from(v) as i32)
             .map_size(|v| if v <= 0 { 1 } else { v });
 
+            let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
+            state.pending_configure_ack = None;
+            state.surface_state.ack_configure(serial);
             state.surface_state.set_geometry(
                 window_geometry.origin.x,
                 window_geometry.origin.y,
@@ -1786,7 +1834,6 @@ impl WaylandWindowStatePtr {
                 window_geometry.size.height,
             );
 
-            let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
             update_window(state);
             if initial_configure {
                 self.frame(None, FrameRequestSource::NativeCallback);
@@ -3341,6 +3388,27 @@ fn should_draw_base(base_unchanged: bool, overlay_drawn: bool) -> bool {
     !base_unchanged || !overlay_drawn
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingConfigureAck {
+    serial: u32,
+    geometry: Bounds<i32>,
+}
+
+fn should_defer_configure_ack(initial_configure: bool, resized: bool) -> bool {
+    !initial_configure && resized
+}
+
+fn take_pending_configure_ack(
+    pending: &mut Option<PendingConfigureAck>,
+    drawing_base: bool,
+) -> Option<PendingConfigureAck> {
+    if drawing_base {
+        pending.take()
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod rounded_rect_tests {
     use super::add_rounded_rect;
@@ -3411,5 +3479,29 @@ mod rounded_rect_tests {
         assert!(super::should_draw_base(true, false));
         assert!(super::should_draw_base(false, true));
         assert!(super::should_draw_base(false, false));
+    }
+
+    #[test]
+    fn test_wayland_window_pending_configure_ack_defers_until_base_draw() {
+        let ack = super::PendingConfigureAck {
+            serial: 42,
+            geometry: Bounds::new(point(0, 0), size(1440, 900)),
+        };
+        let mut pending = Some(ack);
+        assert_eq!(super::take_pending_configure_ack(&mut pending, false), None);
+        assert_eq!(pending, Some(ack));
+        assert_eq!(
+            super::take_pending_configure_ack(&mut pending, true),
+            Some(ack)
+        );
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn test_wayland_window_should_defer_configure_ack_only_for_resizes() {
+        assert!(!super::should_defer_configure_ack(true, false));
+        assert!(!super::should_defer_configure_ack(true, true));
+        assert!(!super::should_defer_configure_ack(false, false));
+        assert!(super::should_defer_configure_ack(false, true));
     }
 }
