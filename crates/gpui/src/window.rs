@@ -3833,6 +3833,11 @@ impl Window {
         self.backdrop_tones.get(&region_id).copied()
     }
 
+    /// Returns all coarse backdrop tones currently known for this window.
+    pub fn backdrop_tones(&self) -> Vec<gpui::BackdropTone> {
+        self.backdrop_tones.values().copied().collect()
+    }
+
     /// Registers a callback invoked when a managed region's backdrop tone changes.
     pub fn observe_backdrop_tone(
         &self,

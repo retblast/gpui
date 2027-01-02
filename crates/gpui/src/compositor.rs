@@ -836,6 +836,11 @@ mod tests {
                         chroma: 0,
                     })
                 );
+                let mut tones = window.backdrop_tones();
+                tones.sort_by_key(|tone| tone.region_id);
+                assert_eq!(tones.len(), 2);
+                assert_eq!(tones[0].region_id, 7);
+                assert_eq!(tones[1].region_id, 8);
             })
             .unwrap();
         assert_eq!(notifications.get(), 2);
